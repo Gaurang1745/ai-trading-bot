@@ -46,8 +46,13 @@ class DhanDataClient:
     """
 
     def __init__(self, client_id: str, access_token: str, notifier=None):
-        from dhanhq import dhanhq as DhanHQ
-        self.dhan = DhanHQ(client_id=client_id, access_token=access_token)
+        import dhanhq as dhanhq_pkg
+        DhanHQ = dhanhq_pkg.dhanhq
+        DhanContext = getattr(dhanhq_pkg, "DhanContext", None)
+        if DhanContext is not None:
+            self.dhan = DhanHQ(DhanContext(client_id, access_token))
+        else:
+            self.dhan = DhanHQ(client_id=client_id, access_token=access_token)
         self.notifier = notifier
 
         # Rate limiter: Dhan market-feed endpoints are sticky when bursted;
