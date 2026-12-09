@@ -16,6 +16,29 @@ export interface Position {
   side: string;
 }
 
+export interface PositionThesis {
+  id: number;
+  symbol: string;
+  product: string;
+  side: string;
+  entry_thesis: string;
+  invalidation_trigger: string;
+  catalyst_notes: string;
+  confidence: number;
+  max_hold_days: number;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpcomingEvent {
+  symbol: string;
+  event_type: string;
+  event_date: string;
+  details: string;
+  source: string;
+}
+
 export interface ActivePosition {
   symbol: string;
   exchange: string;
@@ -29,6 +52,8 @@ export interface ActivePosition {
   days_held: number;
   stop_loss: number;
   target: number;
+  thesis?: PositionThesis | null;
+  upcoming_events?: UpcomingEvent[];
 }
 
 export interface ActivePositionsResponse {
@@ -65,6 +90,14 @@ export interface AgentRunRow {
   output_summary: string | null;
   status: string;
   error_message: string | null;
+  model?: string | null;
+  thinking_tokens?: number | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  tool_calls_count?: number | null;
+  trajectory_file?: string | null;
+  trigger_reason?: string | null;
 }
 
 export interface LLMCall {
@@ -74,6 +107,8 @@ export interface LLMCall {
   call_type: string;
   input_tokens: number;
   output_tokens: number;
+  thinking_tokens?: number | null;
+  cache_read_tokens?: number | null;
   total_cost_usd: number;
   latency_ms: number;
   status: string;
@@ -106,4 +141,30 @@ export interface SummaryStats {
   holdings_count: number;
   positions_count: number;
   trades_today: number;
+}
+
+export interface QuotaSnapshot {
+  timestamp: string;
+  group_name: string;
+  five_hour_pct: number | null;
+  weekly_pct: number | null;
+  reset_time_5h: string | null;
+  reset_time_weekly: string | null;
+  alert_level: string;
+}
+
+export interface PlaybookRule {
+  id: string;
+  text: string;
+  evidence: string;
+  added_at: string;
+  updated_at: string;
+  review_by: string;
+}
+
+export interface PlaybookResponse {
+  updated_at: string | null;
+  rules: PlaybookRule[];
+  risk_overrides: Record<string, number>;
+  overrides_expires_at: string | null;
 }

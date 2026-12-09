@@ -24,7 +24,19 @@ def main():
     )
     parser.add_argument(
         "--once", action="store_true",
-        help="Run a single Market Pulse cycle and exit",
+        help="Run a single Portfolio Manager trading cycle and exit",
+    )
+    parser.add_argument(
+        "--premarket", action="store_true",
+        help="Run Pre-Market Analyst once and exit",
+    )
+    parser.add_argument(
+        "--strategy-daily", action="store_true",
+        help="Run daily EOD Strategy Reviewer once and exit",
+    )
+    parser.add_argument(
+        "--strategy-weekly", action="store_true",
+        help="Run weekly Strategy Reviewer once and exit",
     )
     parser.add_argument(
         "--eod", action="store_true",
@@ -60,8 +72,23 @@ def main():
         orchestrator.stop()
         return
 
+    if args.premarket:
+        orchestrator._run_premarket_research()
+        orchestrator.stop()
+        return
+
+    if args.strategy_daily:
+        orchestrator._run_strategy_review_daily()
+        orchestrator.stop()
+        return
+
+    if args.strategy_weekly:
+        orchestrator._run_strategy_review_weekly()
+        orchestrator.stop()
+        return
+
     if args.once:
-        orchestrator.run_market_pulse_cycle()
+        orchestrator.run_market_pulse_cycle(trigger_reason="manual_once")
         orchestrator.stop()
         return
 

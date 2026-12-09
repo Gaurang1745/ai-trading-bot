@@ -1,103 +1,75 @@
 """
-Watchlist Deep Research Agent.
-Triggered after Sonnet returns a watchlist. Runs in parallel with deep-dive assembly.
-Output feeds into the Trading Decision (Opus) prompt.
+Stock Research Agent (Antigravity CLI + Gemini 4 Neon).
+
+Runs on-demand ONLY for uncached/stale symbols (3h SQLite cache TTL),
+persisting structured notes + binary events via `save_research_note` MCP tool.
 """
 
-import json
+from __future__ import annotations
+
 import logging
 import os
 from datetime import datetime
 
-from src.agents.subprocess_runner import AgentSubprocessRunner, AgentRun
+from src.agents.agy_runner import AgyAgentRunner, AgyAgentRun
 
 logger = logging.getLogger(__name__)
 
 
 class WatchlistResearchAgent:
-    """Per-stock background research for watchlist stocks."""
+    """On-demand per-stock web research backed by SQLite research_cache."""
 
-    def __init__(self, runner: AgentSubprocessRunner, config: dict):
+    def __init__(self, runner: AgyAgentRunner, config: dict, db=None):
         self.runner = runner
         self.config = config
-        self._prompts_dir = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "prompts"
+        self.db = db
+        agy_cfg = config.get("agy", {})
+        models_cfg = agy_cfg.get("models", {})
+        self.model = models_cfg.get("stock_researcher", agy_cfg.get("default_model", "gemini-4-neon-high"))
+        self._schemas_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schemas")
+
+    def filter_uncached(self, symbols: list[str]) -> list[str]:
+        """Return only symbols whose research_cache entry is missing or expired."""
+        clean = [s.upper().strip() for s in symbols if s and s.strip()]
+        if not clean or not self.db:
+            return clean
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        placeholders = ",".join("?" * len(clean))
+        rows = self.db.fetchall(
+            f"SELECT symbol FROM research_cache WHERE symbol IN ({placeholders}) AND expires_at >= ?",
+            (*clean, now_str),
         )
+        fresh = {r["symbol"] for r in rows}
+        return [s for s in clean if s not in fresh]
 
-    def run(self, symbols: list[str], batch_id: int = 0) -> AgentRun:
-        """Research a batch of stocks."""
-        date_str = datetime.now().strftime("%Y-%m-%d")
-        output_dir = self.runner.get_output_dir(date_str)
-        output_path = os.path.join(output_dir, f"watchlist_research_b{batch_id}.json")
-
-        prompt_template = self._load_prompt()
-        prompt = prompt_template.replace(
-            "{symbols}", ", ".join(symbols)
-        ).replace("{output_path}", output_path)
-
-        return self.runner.run_agent(
-            agent_name=f"watchlist_research_b{batch_id}",
-            prompt=prompt,
-            model="claude-opus-4-7[1M]",
-            output_file=output_path,
-            timeout_seconds=420,
-            max_turns=20,
-            effort="max",
-        )
-
-    def run_parallel(self, symbols: list[str], batch_size: int = 5) -> list[AgentRun]:
-        """Split symbols into batches and run research in parallel."""
-        if not symbols:
+    def run_parallel(self, symbols: list[str], batch_size: int = 4) -> list[AgyAgentRun]:
+        """Research only uncached symbols in parallel batches."""
+        uncached = self.filter_uncached(symbols)
+        if not uncached:
+            logger.info("Stock research skipped: all requested symbols are fresh in cache")
             return []
 
-        # Split into batches
-        batches = [symbols[i:i + batch_size] for i in range(0, len(symbols), batch_size)]
+        batches = [uncached[i : i + batch_size] for i in range(0, len(uncached), batch_size)]
+        schema_path = os.path.join(self._schemas_dir, "research_summary.json")
+        today_str = datetime.now().strftime("%Y-%m-%d")
 
-        date_str = datetime.now().strftime("%Y-%m-%d")
-        output_dir = self.runner.get_output_dir(date_str)
-        prompt_template = self._load_prompt()
-
-        agent_specs = []
+        specs = []
         for idx, batch in enumerate(batches):
-            output_path = os.path.join(output_dir, f"watchlist_research_b{idx}.json")
-            prompt = prompt_template.replace(
-                "{symbols}", ", ".join(batch)
-            ).replace("{output_path}", output_path)
-
-            agent_specs.append({
-                "agent_name": f"watchlist_research_b{idx}",
+            prompt = (
+                f"Date: {today_str}. Research these NSE stocks: {', '.join(batch)}.\n"
+                "For each ticker, search the web for recent 48-72h news, governance/regulatory red flags "
+                "(SFIO/SEBI/RBI/USFDA/promoter pledge), peer/sector context, and any upcoming binary catalysts "
+                "(earnings, concalls with time, board meets, ex-dates). "
+                "Call save_research_note() via MCP for EVERY symbol (including structured upcoming_events)."
+            )
+            specs.append({
+                "agent_name": "stock-researcher",
                 "prompt": prompt,
-                "model": "claude-opus-4-7[1M]",
-                "output_file": output_path,
-                "timeout_seconds": 420,
-                "max_turns": 20,
-                "effort": "max",
+                "model": self.model,
+                "json_schema": schema_path if os.path.exists(schema_path) else None,
+                "timeout_seconds": 300,
+                "trigger_reason": f"uncached_research_b{idx}",
+                "call_type": "STOCK_RESEARCH",
             })
 
-        return self.runner.run_agents_parallel(agent_specs, max_concurrent=3)
-
-    def get_all_research(self) -> list[dict]:
-        """Read all watchlist research files for today."""
-        date_str = datetime.now().strftime("%Y-%m-%d")
-        output_dir = self.runner.get_output_dir(date_str)
-        results = []
-
-        if not os.path.exists(output_dir):
-            return results
-
-        for fname in sorted(os.listdir(output_dir)):
-            if fname.startswith("watchlist_research_") and fname.endswith(".json"):
-                try:
-                    with open(os.path.join(output_dir, fname), "r") as f:
-                        data = json.load(f)
-                        if "stocks" in data:
-                            results.extend(data["stocks"])
-                except Exception as e:
-                    logger.warning(f"Failed to read {fname}: {e}")
-
-        return results
-
-    def _load_prompt(self) -> str:
-        path = os.path.join(self._prompts_dir, "watchlist_research.md")
-        with open(path, "r") as f:
-            return f.read()
+        return self.runner.run_agents_parallel(specs, max_concurrent=3)

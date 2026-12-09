@@ -28,6 +28,15 @@ class ExecutionEngine:
         """
         action = order.get("action", "").upper()
 
+        # CANCEL: cancel an open/pending paper order
+        if action == "CANCEL":
+            order_id = order.get("order_id", "")
+            cancel_res = self.paper_broker.cancel_order(
+                order_id=order_id,
+                reason=order.get("reasoning", "")[:120],
+            )
+            return cancel_res
+
         # MODIFY: adjust SL/target on an existing position — not a new trade
         if action == "MODIFY":
             modify_result = self.paper_broker.modify_sl_target(

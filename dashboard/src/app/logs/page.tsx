@@ -18,12 +18,55 @@ type CallEntry = {
   } | null;
 };
 
-type Tab = "ai" | "agents";
+type TrajectorySummary = {
+  file: string;
+  agent_name: string;
+  model?: string;
+  trigger_reason?: string;
+  started_at?: string;
+  duration_seconds?: number;
+  status: string;
+  tool_calls_count?: number;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    thinking_tokens?: number;
+    cache_read_tokens?: number;
+  };
+};
+
+type TrajectoryStep = {
+  step_index?: number;
+  step_type?: string;
+  tool_name?: string;
+  parameters?: Record<string, unknown>;
+  output_preview?: string;
+  text_preview?: string;
+  duration_seconds?: number;
+  error?: unknown;
+};
+
+type TrajectoryDetail = TrajectorySummary & {
+  conversation_id?: string;
+  error_message?: string | null;
+  prompt?: string;
+  response?: string;
+  structured_output?: Record<string, unknown> | null;
+  steps?: TrajectoryStep[];
+};
+
+type Tab = "trajectories" | "ai" | "agents";
 
 export default function LogsBrowser() {
-  const [tab, setTab] = useState<Tab>("ai");
+  const [tab, setTab] = useState<Tab>("trajectories");
   const [dates, setDates] = useState<string[]>([]);
   const [date, setDate] = useState<string>("");
+
+  // Trajectories
+  const [trajectories, setTrajectories] = useState<TrajectorySummary[]>([]);
+  const [selectedTraj, setSelectedTraj] = useState<string>("");
+  const [trajDetail, setTrajDetail] = useState<TrajectoryDetail | null>(null);
+  const [showPrompt, setShowPrompt] = useState<boolean>(false);
 
   // AI calls
   const [calls, setCalls] = useState<CallEntry[]>([]);
@@ -36,83 +79,97 @@ export default function LogsBrowser() {
   const [selectedAgentFile, setSelectedAgentFile] = useState<string>("");
   const [agentFileContent, setAgentFileContent] = useState<string>("");
 
-  // View mode: "formatted" (pretty-rendered) or "raw" (plain text)
   const [viewMode, setViewMode] = useState<"formatted" | "raw">("formatted");
 
-  // Load dates whenever tab changes
-  useEffect(() => {
-    const url = tab === "ai" ? "/api/ai-logs" : "/api/agent-outputs";
-    fetch(url)
-      .then((r) => r.json())
-      .then((d: string[]) => {
-        setDates(d);
-        if (d.length > 0) setDate(d[0]);
-      });
-    // Reset selections
+  const switchTab = (next: Tab) => {
+    setTab(next);
+    setSelectedTraj("");
+    setTrajDetail(null);
     setSelectedCall("");
     setCallFiles({});
     setActiveFile("");
     setSelectedAgentFile("");
     setAgentFileContent("");
+  };
+
+  // Load dates whenever tab changes
+  useEffect(() => {
+    const url =
+      tab === "trajectories"
+        ? "/api/trajectories"
+        : tab === "ai"
+          ? "/api/ai-logs"
+          : "/api/agent-outputs";
+    fetch(url)
+      .then((r) => r.json())
+      .then((d: string[]) => {
+        setDates(Array.isArray(d) ? d : []);
+        setDate(Array.isArray(d) && d.length > 0 ? d[0] : "");
+      });
   }, [tab]);
 
-  // Load calls/files for selected date
+  // Load entries for selected date
   useEffect(() => {
     if (!date) return;
-    if (tab === "ai") {
+    if (tab === "trajectories") {
+      fetch(`/api/trajectories?date=${date}`)
+        .then((r) => r.json())
+        .then((d: TrajectorySummary[]) => setTrajectories(Array.isArray(d) ? d : []));
+    } else if (tab === "ai") {
       fetch(`/api/ai-logs?date=${date}`)
         .then((r) => r.json())
-        .then((d: CallEntry[]) => setCalls(d));
+        .then((d: CallEntry[]) => setCalls(Array.isArray(d) ? d : []));
     } else {
       fetch(`/api/agent-outputs?date=${date}`)
         .then((r) => r.json())
-        .then((d: string[]) => setAgentFiles(d));
+        .then((d: string[]) => setAgentFiles(Array.isArray(d) ? d : []));
     }
   }, [date, tab]);
 
-  // Load files for a specific AI call
+  // Load single trajectory detail
+  useEffect(() => {
+    if (tab !== "trajectories" || !date || !selectedTraj) return;
+    fetch(`/api/trajectories?date=${date}&file=${encodeURIComponent(selectedTraj)}`)
+      .then((r) => r.json())
+      .then((d: TrajectoryDetail) => setTrajDetail(d));
+  }, [selectedTraj, date, tab]);
+
+  // Load AI call files
   useEffect(() => {
     if (tab !== "ai" || !date || !selectedCall) return;
     fetch(`/api/ai-logs?date=${date}&call=${encodeURIComponent(selectedCall)}`)
       .then((r) => r.json())
       .then((d: Record<string, string>) => {
         setCallFiles(d);
-        // Auto-select metadata first, else first file
         const keys = Object.keys(d);
         if (keys.includes("metadata.json")) setActiveFile("metadata.json");
         else if (keys.length) setActiveFile(keys[0]);
       });
   }, [selectedCall, date, tab]);
 
-  // Load agent file contents
+  // Load agent output file
   useEffect(() => {
     if (tab !== "agents" || !date || !selectedAgentFile) return;
     fetch(
-      `/api/agent-outputs?date=${date}&file=${encodeURIComponent(
-        selectedAgentFile
-      )}`
-    )
-      .then(async (r) => {
-        const ct = r.headers.get("content-type") || "";
-        if (ct.includes("application/json")) {
-          const j = await r.json();
-          setAgentFileContent(JSON.stringify(j, null, 2));
-        } else {
-          setAgentFileContent(await r.text());
-        }
-      });
+      `/api/agent-outputs?date=${date}&file=${encodeURIComponent(selectedAgentFile)}`
+    ).then(async (r) => {
+      const ct = r.headers.get("content-type") || "";
+      if (ct.includes("application/json")) {
+        const j = await r.json();
+        setAgentFileContent(JSON.stringify(j, null, 2));
+      } else {
+        setAgentFileContent(await r.text());
+      }
+    });
   }, [selectedAgentFile, date, tab]);
 
   const formatMeta = (m: CallEntry["metadata"]) => {
     if (!m) return "";
     const model = m.model || "?";
     const type = m.call_type || "?";
-    const toks = m.tokens
-      ? `${m.tokens.input ?? 0}+${m.tokens.output ?? 0}`
-      : "";
-    const cost = m.cost_usd?.total_cost_usd?.toFixed(4) ?? "-";
+    const toks = m.tokens ? `${m.tokens.input ?? 0}+${m.tokens.output ?? 0}` : "";
     const lat = m.latency_ms ? `${(m.latency_ms / 1000).toFixed(1)}s` : "";
-    return `${model.replace("claude-", "")} · ${type} · ${toks} tok · $${cost} · ${lat}`;
+    return `${model} · ${type} · ${toks} tok · ${lat}`;
   };
 
   return (
@@ -122,19 +179,22 @@ export default function LogsBrowser() {
           ← Back to dashboard
         </Link>
         <h1 style={{ fontSize: "1.8rem", fontWeight: 700, marginTop: "0.5rem" }}>
-          Logs Browser
+          Agent Trajectories &amp; Logs
         </h1>
         <p style={{ color: "var(--muted)", fontSize: "0.9rem" }}>
-          Browse AI call prompts/responses and agent output files
+          Inspect step-by-step MCP tool calls, web searches, AI calls, and agent output files
         </p>
       </header>
 
       {/* Tab switcher */}
       <div style={{ display: "flex", gap: "0.5rem", marginBottom: "1rem" }}>
-        <TabBtn active={tab === "ai"} onClick={() => setTab("ai")}>
+        <TabBtn active={tab === "trajectories"} onClick={() => switchTab("trajectories")}>
+          Tool Trajectories
+        </TabBtn>
+        <TabBtn active={tab === "ai"} onClick={() => switchTab("ai")}>
           AI Calls
         </TabBtn>
-        <TabBtn active={tab === "agents"} onClick={() => setTab("agents")}>
+        <TabBtn active={tab === "agents"} onClick={() => switchTab("agents")}>
           Agent Outputs
         </TabBtn>
       </div>
@@ -149,6 +209,7 @@ export default function LogsBrowser() {
           onChange={(e) => setDate(e.target.value)}
           style={{ padding: "0.3rem 0.5rem", fontSize: "0.9rem" }}
         >
+          {dates.length === 0 && <option value="">No dates</option>}
           {dates.map((d) => (
             <option key={d} value={d}>
               {d}
@@ -157,9 +218,152 @@ export default function LogsBrowser() {
         </select>
       </div>
 
-      {tab === "ai" ? (
+      {tab === "trajectories" ? (
+        <div style={{ display: "grid", gridTemplateColumns: "340px 1fr", gap: "1rem" }}>
+          {/* Trajectory list */}
+          <div style={{ border: "1px solid var(--border)", borderRadius: 6 }}>
+            <div style={{ padding: "0.5rem 0.75rem", borderBottom: "1px solid var(--border)", fontWeight: 600, fontSize: "0.85rem" }}>
+              Runs ({trajectories.length})
+            </div>
+            <div style={{ maxHeight: 650, overflow: "auto" }}>
+              {trajectories.length === 0 ? (
+                <div style={{ padding: "1rem", color: "var(--muted)", fontSize: "0.85rem" }}>
+                  No trajectory logs for this date.
+                </div>
+              ) : (
+                trajectories.map((t) => (
+                  <div
+                    key={t.file}
+                    onClick={() => setSelectedTraj(t.file)}
+                    style={{
+                      padding: "0.55rem 0.75rem",
+                      borderBottom: "1px solid var(--border)",
+                      cursor: "pointer",
+                      background: selectedTraj === t.file ? "#f0ece0" : "transparent",
+                      fontSize: "0.8rem",
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 600 }}>
+                      <span>{t.agent_name}</span>
+                      <span className="mono" style={{ fontSize: "0.72rem" }}>{t.status}</span>
+                    </div>
+                    <div style={{ color: "var(--muted)", fontSize: "0.72rem", marginTop: 2 }}>
+                      {t.file.split("_")[1] ?? ""} · {t.trigger_reason || "scheduled"} · {t.tool_calls_count ?? 0} tools · {(t.duration_seconds ?? 0).toFixed(1)}s
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* Trajectory detail timeline */}
+          <div style={{ border: "1px solid var(--border)", borderRadius: 6, minHeight: 650, padding: "1rem" }}>
+            {trajDetail ? (
+              <div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", borderBottom: "1px solid var(--border)", paddingBottom: "0.6rem", marginBottom: "0.8rem" }}>
+                  <div>
+                    <strong style={{ fontSize: "1rem" }}>{trajDetail.agent_name}</strong>
+                    <span style={{ color: "var(--muted)", fontSize: "0.8rem", marginLeft: 8 }}>
+                      {trajDetail.model} · {trajDetail.trigger_reason}
+                    </span>
+                  </div>
+                  <div className="mono" style={{ fontSize: "0.75rem", color: "var(--muted)" }}>
+                    {trajDetail.duration_seconds?.toFixed(1)}s · {trajDetail.tool_calls_count ?? 0} tool calls
+                  </div>
+                </div>
+
+                {/* Token usage strip */}
+                <div className="mono" style={{ fontSize: "0.75rem", color: "var(--muted)", marginBottom: "0.8rem", display: "flex", gap: "1rem", flexWrap: "wrap" }}>
+                  <span>In: {(trajDetail.usage?.input_tokens ?? 0).toLocaleString()}</span>
+                  <span>Out: {(trajDetail.usage?.output_tokens ?? 0).toLocaleString()}</span>
+                  <span>Think: {(trajDetail.usage?.thinking_tokens ?? 0).toLocaleString()}</span>
+                  <span>Cache Read: {(trajDetail.usage?.cache_read_tokens ?? 0).toLocaleString()}</span>
+                  {trajDetail.conversation_id && <span>Conv: {trajDetail.conversation_id.slice(0, 8)}</span>}
+                </div>
+
+                {trajDetail.error_message && (
+                  <div style={{ color: "var(--negative)", fontSize: "0.82rem", marginBottom: "0.8rem" }}>
+                    Error: {trajDetail.error_message}
+                  </div>
+                )}
+
+                <button
+                  onClick={() => setShowPrompt((p) => !p)}
+                  style={{ fontSize: "0.75rem", padding: "0.25rem 0.6rem", marginBottom: "0.8rem", cursor: "pointer" }}
+                >
+                  {showPrompt ? "Hide Prompt" : "Show Prompt"}
+                </button>
+                {showPrompt && trajDetail.prompt && (
+                  <pre style={{ background: "var(--card-bg)", padding: "0.75rem", borderRadius: 6, fontSize: "0.72rem", whiteSpace: "pre-wrap", marginBottom: "1rem", maxHeight: 220, overflow: "auto" }}>
+                    {trajDetail.prompt}
+                  </pre>
+                )}
+
+                {/* Step-by-step tool timeline */}
+                <h3 style={{ fontSize: "0.9rem", fontWeight: 700, marginBottom: "0.5rem" }}>
+                  Execution Timeline ({trajDetail.steps?.length ?? 0} steps)
+                </h3>
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem", marginBottom: "1rem" }}>
+                  {(trajDetail.steps ?? []).map((st, idx) => (
+                    <details
+                      key={idx}
+                      style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "0.5rem 0.7rem", fontSize: "0.8rem" }}
+                    >
+                      <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+                        <span className="mono" style={{ color: "var(--muted)", marginRight: 6 }}>#{idx + 1}</span>
+                        {st.tool_name ? `Tool: ${st.tool_name}` : st.step_type || "step"}
+                        {st.duration_seconds != null && (
+                          <span className="mono" style={{ color: "var(--muted)", marginLeft: 8, fontWeight: 400 }}>
+                            ({st.duration_seconds.toFixed(2)}s)
+                          </span>
+                        )}
+                      </summary>
+                      <div style={{ marginTop: "0.5rem" }}>
+                        {st.parameters && (
+                          <div style={{ marginBottom: "0.4rem" }}>
+                            <div style={{ fontSize: "0.7rem", color: "var(--muted)", textTransform: "uppercase" }}>Parameters</div>
+                            <pre style={{ fontSize: "0.72rem", whiteSpace: "pre-wrap", margin: 0, maxHeight: 160, overflow: "auto" }}>
+                              {JSON.stringify(st.parameters, null, 2)}
+                            </pre>
+                          </div>
+                        )}
+                        {st.output_preview && (
+                          <div>
+                            <div style={{ fontSize: "0.7rem", color: "var(--muted)", textTransform: "uppercase" }}>Output Preview</div>
+                            <pre style={{ fontSize: "0.72rem", whiteSpace: "pre-wrap", margin: 0, maxHeight: 200, overflow: "auto" }}>
+                              {st.output_preview}
+                            </pre>
+                          </div>
+                        )}
+                        {st.text_preview && (
+                          <pre style={{ fontSize: "0.75rem", whiteSpace: "pre-wrap", margin: 0 }}>
+                            {st.text_preview}
+                          </pre>
+                        )}
+                      </div>
+                    </details>
+                  ))}
+                </div>
+
+                {/* Final response / structured output */}
+                <h3 style={{ fontSize: "0.9rem", fontWeight: 700, marginBottom: "0.4rem" }}>
+                  Final Output
+                </h3>
+                <pre style={{ background: "var(--card-bg)", padding: "0.75rem", borderRadius: 6, fontSize: "0.74rem", whiteSpace: "pre-wrap", maxHeight: 300, overflow: "auto" }}>
+                  {trajDetail.structured_output
+                    ? JSON.stringify(trajDetail.structured_output, null, 2)
+                    : trajDetail.response || "(empty)"}
+                </pre>
+              </div>
+            ) : (
+              <div style={{ padding: "2rem", color: "var(--muted)" }}>
+                Select an agent run on the left to inspect its MCP tool calls, web searches, and reasoning telemetry.
+              </div>
+            )}
+          </div>
+        </div>
+      ) : tab === "ai" ? (
         <div style={{ display: "grid", gridTemplateColumns: "320px 1fr", gap: "1rem" }}>
-          {/* Call list */}
           <div style={{ border: "1px solid var(--border)", borderRadius: 6 }}>
             <div style={{ padding: "0.5rem 0.75rem", borderBottom: "1px solid var(--border)", fontWeight: 600, fontSize: "0.85rem" }}>
               AI Calls ({calls.length})
@@ -186,17 +390,10 @@ export default function LogsBrowser() {
             </div>
           </div>
 
-          {/* File viewer */}
           <div style={{ border: "1px solid var(--border)", borderRadius: 6, minHeight: 600 }}>
             {selectedCall ? (
               <>
-                <div
-                  style={{
-                    display: "flex",
-                    borderBottom: "1px solid var(--border)",
-                    justifyContent: "space-between",
-                  }}
-                >
+                <div style={{ display: "flex", borderBottom: "1px solid var(--border)", justifyContent: "space-between" }}>
                   <div style={{ display: "flex", flexWrap: "wrap" }}>
                     {Object.keys(callFiles).map((f) => (
                       <button
@@ -219,23 +416,9 @@ export default function LogsBrowser() {
                   <ViewToggle value={viewMode} onChange={setViewMode} />
                 </div>
                 {viewMode === "formatted" ? (
-                  <FormattedView
-                    filename={activeFile}
-                    content={callFiles[activeFile] || ""}
-                  />
+                  <FormattedView filename={activeFile} content={callFiles[activeFile] || ""} />
                 ) : (
-                  <pre
-                    style={{
-                      padding: "1rem",
-                      fontSize: "0.75rem",
-                      fontFamily: "SF Mono, Cascadia Code, Fira Code, monospace",
-                      whiteSpace: "pre-wrap",
-                      wordBreak: "break-word",
-                      maxHeight: 560,
-                      overflow: "auto",
-                      margin: 0,
-                    }}
-                  >
+                  <pre style={{ padding: "1rem", fontSize: "0.75rem", fontFamily: "SF Mono, Cascadia Code, Fira Code, monospace", whiteSpace: "pre-wrap", wordBreak: "break-word", maxHeight: 560, overflow: "auto", margin: 0 }}>
                     {callFiles[activeFile] || ""}
                   </pre>
                 )}
@@ -249,7 +432,6 @@ export default function LogsBrowser() {
         </div>
       ) : (
         <div style={{ display: "grid", gridTemplateColumns: "320px 1fr", gap: "1rem" }}>
-          {/* Agent file list */}
           <div style={{ border: "1px solid var(--border)", borderRadius: 6 }}>
             <div style={{ padding: "0.5rem 0.75rem", borderBottom: "1px solid var(--border)", fontWeight: 600, fontSize: "0.85rem" }}>
               Agent Outputs ({agentFiles.length})
@@ -273,38 +455,16 @@ export default function LogsBrowser() {
             </div>
           </div>
 
-          {/* File viewer */}
           <div style={{ border: "1px solid var(--border)", borderRadius: 6, minHeight: 600 }}>
             {selectedAgentFile ? (
               <>
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "flex-end",
-                    borderBottom: "1px solid var(--border)",
-                    padding: "0.25rem 0.5rem",
-                  }}
-                >
+                <div style={{ display: "flex", justifyContent: "flex-end", borderBottom: "1px solid var(--border)", padding: "0.25rem 0.5rem" }}>
                   <ViewToggle value={viewMode} onChange={setViewMode} />
                 </div>
                 {viewMode === "formatted" ? (
-                  <FormattedView
-                    filename={selectedAgentFile}
-                    content={agentFileContent}
-                  />
+                  <FormattedView filename={selectedAgentFile} content={agentFileContent} />
                 ) : (
-                  <pre
-                    style={{
-                      padding: "1rem",
-                      fontSize: "0.75rem",
-                      fontFamily: "SF Mono, Cascadia Code, Fira Code, monospace",
-                      whiteSpace: "pre-wrap",
-                      wordBreak: "break-word",
-                      maxHeight: 560,
-                      overflow: "auto",
-                      margin: 0,
-                    }}
-                  >
+                  <pre style={{ padding: "1rem", fontSize: "0.75rem", fontFamily: "SF Mono, Cascadia Code, Fira Code, monospace", whiteSpace: "pre-wrap", wordBreak: "break-word", maxHeight: 560, overflow: "auto", margin: 0 }}>
                     {agentFileContent}
                   </pre>
                 )}

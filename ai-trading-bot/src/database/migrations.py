@@ -320,6 +320,75 @@ CREATE TABLE IF NOT EXISTS agent_runs (
 );
 
 -- ═══════════════════════════════════════════════════════════
+-- POSITION THESES (structured agent memory per position)
+-- ═══════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS position_theses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL,
+    exchange TEXT NOT NULL DEFAULT 'NSE',
+    product TEXT NOT NULL DEFAULT 'CNC',
+    side TEXT NOT NULL DEFAULT 'BUY',
+    entry_thesis TEXT NOT NULL,
+    invalidation_trigger TEXT NOT NULL DEFAULT '',
+    catalyst_notes TEXT DEFAULT '',
+    confidence REAL DEFAULT 0.0,
+    max_hold_days INTEGER DEFAULT 15,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    closed_at DATETIME,
+    close_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_position_theses_symbol_status ON position_theses(symbol, status);
+
+-- ═══════════════════════════════════════════════════════════
+-- UPCOMING BINARY EVENTS (earnings, concalls, ex-dates)
+-- ═══════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS upcoming_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    event_date DATE NOT NULL,
+    details TEXT DEFAULT '',
+    source TEXT DEFAULT '',
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(symbol, event_type, event_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_upcoming_events_date ON upcoming_events(event_date);
+CREATE INDEX IF NOT EXISTS idx_upcoming_events_symbol ON upcoming_events(symbol);
+
+-- ═══════════════════════════════════════════════════════════
+-- RESEARCH CACHE (intraday TTL cache for stock research)
+-- ═══════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS research_cache (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL UNIQUE,
+    fetched_at DATETIME NOT NULL,
+    expires_at DATETIME NOT NULL,
+    sentiment TEXT DEFAULT 'NEUTRAL',
+    confidence_modifier REAL DEFAULT 0.0,
+    payload_json TEXT NOT NULL
+);
+
+-- ═══════════════════════════════════════════════════════════
+-- QUOTA SNAPSHOTS (agy usage --json telemetry)
+-- ═══════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS quota_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp DATETIME NOT NULL,
+    group_name TEXT NOT NULL,
+    five_hour_pct REAL,
+    weekly_pct REAL,
+    reset_time_5h TEXT,
+    reset_time_weekly TEXT,
+    alert_level TEXT DEFAULT 'OK'
+);
+
+CREATE INDEX IF NOT EXISTS idx_quota_snapshots_ts ON quota_snapshots(timestamp);
+
+-- ═══════════════════════════════════════════════════════════
 -- CONVENIENCE VIEWS
 -- ═══════════════════════════════════════════════════════════
 
@@ -415,9 +484,25 @@ def _run_alter_migrations(db) -> None:
     alter_statements = [
         "ALTER TABLE paper_positions ADD COLUMN stop_loss REAL DEFAULT 0",
         "ALTER TABLE paper_positions ADD COLUMN target REAL DEFAULT 0",
+        "ALTER TABLE paper_holdings ADD COLUMN stop_loss REAL DEFAULT 0",
+        "ALTER TABLE paper_holdings ADD COLUMN target REAL DEFAULT 0",
+        "ALTER TABLE paper_holdings ADD COLUMN entry_date DATE",
+        "ALTER TABLE paper_holdings ADD COLUMN max_hold_days INTEGER DEFAULT 15",
         "ALTER TABLE portfolio_snapshots ADD COLUMN mode TEXT NOT NULL DEFAULT 'PAPER'",
         "ALTER TABLE watchlist_history ADD COLUMN mode TEXT NOT NULL DEFAULT 'PAPER'",
         "ALTER TABLE trades ADD COLUMN pnl REAL",
+        "ALTER TABLE agent_runs ADD COLUMN conversation_id TEXT",
+        "ALTER TABLE agent_runs ADD COLUMN model TEXT",
+        "ALTER TABLE agent_runs ADD COLUMN thinking_tokens INTEGER DEFAULT 0",
+        "ALTER TABLE agent_runs ADD COLUMN input_tokens INTEGER DEFAULT 0",
+        "ALTER TABLE agent_runs ADD COLUMN output_tokens INTEGER DEFAULT 0",
+        "ALTER TABLE agent_runs ADD COLUMN cache_read_tokens INTEGER DEFAULT 0",
+        "ALTER TABLE agent_runs ADD COLUMN tool_calls_count INTEGER DEFAULT 0",
+        "ALTER TABLE agent_runs ADD COLUMN trajectory_file TEXT",
+        "ALTER TABLE agent_runs ADD COLUMN trigger_reason TEXT",
+        "ALTER TABLE llm_calls ADD COLUMN thinking_tokens INTEGER DEFAULT 0",
+        "ALTER TABLE llm_calls ADD COLUMN conversation_id TEXT",
+        "ALTER TABLE llm_calls ADD COLUMN trajectory_file TEXT",
     ]
     for stmt in alter_statements:
         try:

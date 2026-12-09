@@ -10,7 +10,34 @@ import type {
   DailySummary,
   ActivePosition,
   ActivePositionsResponse,
+  QuotaSnapshot,
+  PlaybookResponse,
 } from "@/lib/types";
+
+function formatModelName(model?: string | null): string {
+  if (!model) return "-";
+  const m = model.toLowerCase();
+  if (m.includes("neon")) {
+    if (m.includes("xhigh")) return "Neon (XHigh)";
+    if (m.includes("high")) return "Neon (High)";
+    if (m.includes("medium")) return "Neon (Med)";
+    return "Neon";
+  }
+  if (m.includes("carbon")) return "Carbon";
+  if (m.includes("hydrogen")) return "Hydrogen";
+  if (m.includes("opus")) return "Opus";
+  if (m.includes("sonnet")) return "Sonnet";
+  if (m.includes("haiku")) return "Haiku";
+  return model;
+}
+
+function quotaColor(level?: string): string {
+  if (level === "CRITICAL" || level === "EXHAUSTED" || level === "AUTH_ERROR") {
+    return "var(--negative)";
+  }
+  if (level === "WARNING") return "#b7791f";
+  return "var(--positive)";
+}
 
 function formatINR(n: number): string {
   return new Intl.NumberFormat("en-IN", {
@@ -53,20 +80,26 @@ export default function Dashboard() {
   const [performance, setPerformance] = useState<DailySummary[]>([]);
   const [positions, setPositions] = useState<ActivePosition[]>([]);
   const [positionsSnapshotTs, setPositionsSnapshotTs] = useState<string | null>(null);
+  const [quota, setQuota] = useState<QuotaSnapshot | null>(null);
+  const [playbook, setPlaybook] = useState<PlaybookResponse | null>(null);
+  const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
   const [lastRefresh, setLastRefresh] = useState<string>("");
   const [error, setError] = useState<string>("");
 
   const refresh = async () => {
     try {
-      const [sumRes, trRes, agRes, llmRes, perfRes, posRes, histRes] = await Promise.all([
-        fetch("/api/summary"),
-        fetch("/api/trades"),
-        fetch("/api/agents"),
-        fetch("/api/llm-calls"),
-        fetch("/api/performance"),
-        fetch("/api/positions"),
-        fetch("/api/trade-history"),
-      ]);
+      const [sumRes, trRes, agRes, llmRes, perfRes, posRes, histRes, quotaRes, pbRes] =
+        await Promise.all([
+          fetch("/api/summary"),
+          fetch("/api/trades"),
+          fetch("/api/agents"),
+          fetch("/api/llm-calls"),
+          fetch("/api/performance"),
+          fetch("/api/positions"),
+          fetch("/api/trade-history"),
+          fetch("/api/quota"),
+          fetch("/api/playbook"),
+        ]);
 
       if (sumRes.ok) setSummary(await sumRes.json());
       if (trRes.ok) setTrades(await trRes.json());
@@ -79,6 +112,11 @@ export default function Dashboard() {
         setPositionsSnapshotTs(data.snapshot_timestamp ?? null);
       }
       if (histRes.ok) setTradeHistory(await histRes.json());
+      if (quotaRes.ok) {
+        const q = await quotaRes.json();
+        setQuota(q.latest ?? null);
+      }
+      if (pbRes.ok) setPlaybook(await pbRes.json());
 
       setLastRefresh(new Date().toLocaleTimeString());
       setError("");
@@ -88,9 +126,16 @@ export default function Dashboard() {
   };
 
   useEffect(() => {
-    refresh();
-    const interval = setInterval(refresh, 15000);
-    return () => clearInterval(interval);
+    const timer = setTimeout(() => {
+      void refresh();
+    }, 0);
+    const interval = setInterval(() => {
+      void refresh();
+    }, 15000);
+    return () => {
+      clearTimeout(timer);
+      clearInterval(interval);
+    };
   }, []);
 
   const isMarketOpen = (() => {
@@ -125,7 +170,7 @@ export default function Dashboard() {
           {isMarketOpen ? "MARKET OPEN" : "MARKET CLOSED"} &nbsp;&middot;&nbsp;
           Last refresh: {lastRefresh || "loading..."} &nbsp;&middot;&nbsp;
           <Link href="/logs" style={{ color: "var(--foreground)", textDecoration: "underline" }}>
-            Browse AI logs →
+            Browse Trajectories &amp; AI Logs →
           </Link>
         </p>
         {error && (
@@ -170,14 +215,25 @@ export default function Dashboard() {
             value={`${(summary.win_rate * 100).toFixed(0)}%`}
             sub={`${summary.trades_today} trades today`}
           />
-          <StatCard
-            label="AI Cost Today"
-            value={`$${summary.ai_cost_today.toFixed(4)}`}
-          />
-          <StatCard
-            label="AI Cost To Date"
-            value={`$${summary.ai_cost_total.toFixed(4)}`}
-          />
+          {quota ? (
+            <StatCard
+              label="Gemini Quota"
+              value={`5h ${quota.five_hour_pct ?? "?"}% · Wk ${quota.weekly_pct ?? "?"}%`}
+              color={quotaColor(quota.alert_level)}
+              sub={`Status: ${quota.alert_level} · ${quota.timestamp.split(" ")[1]?.slice(0, 5) ?? ""}`}
+            />
+          ) : (
+            <>
+              <StatCard
+                label="AI Cost Today"
+                value={`$${summary.ai_cost_today.toFixed(4)}`}
+              />
+              <StatCard
+                label="AI Cost To Date"
+                value={`$${summary.ai_cost_total.toFixed(4)}`}
+              />
+            </>
+          )}
         </div>
       )}
 
@@ -219,12 +275,12 @@ export default function Dashboard() {
         )}
       </Section>
 
-      {/* Active Positions — live book from the latest mark-to-market snapshot */}
+      {/* Active Positions — live book + structured Thesis Journal */}
       <Section
-        title="Active Positions"
+        title="Active Positions & Theses"
         subtitle={
           positionsSnapshotTs
-            ? `as of ${positionsSnapshotTs.replace("T", " ").slice(0, 16)}`
+            ? `as of ${positionsSnapshotTs.replace("T", " ").slice(0, 16)} · click a row for thesis`
             : undefined
         }
       >
@@ -236,8 +292,9 @@ export default function Dashboard() {
               <tr>
                 <th>Symbol</th>
                 <th>Side</th>
-                <th>Product</th>
+                <th>Type</th>
                 <th>Qty</th>
+                <th>Days</th>
                 <th>Entry</th>
                 <th>LTP</th>
                 <th>P&L</th>
@@ -247,34 +304,137 @@ export default function Dashboard() {
               </tr>
             </thead>
             <tbody>
-              {positions.map((p) => (
-                <tr key={`${p.symbol}-${p.product}-${p.side}`}>
-                  <td style={{ fontWeight: 600 }}>{p.symbol}</td>
-                  <td><SideTag side={p.side} /></td>
-                  <td>{p.product}</td>
-                  <td className="mono">{p.quantity}</td>
-                  <td className="mono">{p.entry_price.toFixed(2)}</td>
-                  <td className="mono">
-                    {p.last_price ? p.last_price.toFixed(2) : "-"}
-                  </td>
-                  <td className="mono" style={{ color: pnlColor(p.pnl) }}>
-                    {formatINR(p.pnl)}
-                  </td>
-                  <td className="mono" style={{ color: pnlColor(p.pnl_pct) }}>
-                    {p.pnl_pct.toFixed(2)}%
-                  </td>
-                  <td className="mono">
-                    {p.stop_loss ? p.stop_loss.toFixed(2) : "-"}
-                  </td>
-                  <td className="mono">
-                    {p.target ? p.target.toFixed(2) : "-"}
-                  </td>
-                </tr>
-              ))}
+              {positions.map((p) => {
+                const rowKey = `${p.symbol}-${p.product}-${p.side}`;
+                const isExp = expandedSymbol === rowKey;
+                const hasDetail = Boolean(p.thesis || (p.upcoming_events && p.upcoming_events.length > 0));
+                return (
+                  <tr
+                    key={rowKey}
+                    onClick={() => hasDetail && setExpandedSymbol(isExp ? null : rowKey)}
+                    style={{ cursor: hasDetail ? "pointer" : "default" }}
+                  >
+                    <td style={{ fontWeight: 600 }}>
+                      {p.symbol}
+                      {p.upcoming_events && p.upcoming_events.length > 0 && (
+                        <span
+                          title={p.upcoming_events.map((e) => `${e.event_date}: ${e.event_type} ${e.details}`).join("\n")}
+                          style={{
+                            marginLeft: 6,
+                            fontSize: "0.65rem",
+                            padding: "1px 5px",
+                            borderRadius: 4,
+                            background: "#fef3c7",
+                            color: "#92400e",
+                            fontWeight: 600,
+                          }}
+                        >
+                          {p.upcoming_events[0].event_type}
+                        </span>
+                      )}
+                      {isExp && p.thesis && (
+                        <div style={{ fontWeight: 400, fontSize: "0.75rem", color: "var(--muted)", marginTop: 6, lineHeight: 1.4 }}>
+                          <div><strong>Thesis:</strong> {p.thesis.entry_thesis}</div>
+                          {p.thesis.invalidation_trigger && (
+                            <div><strong>Invalidation:</strong> {p.thesis.invalidation_trigger}</div>
+                          )}
+                          {p.thesis.catalyst_notes && (
+                            <div><strong>Catalysts:</strong> {p.thesis.catalyst_notes}</div>
+                          )}
+                        </div>
+                      )}
+                    </td>
+                    <td><SideTag side={p.side} /></td>
+                    <td>{p.product}</td>
+                    <td className="mono">{p.quantity}</td>
+                    <td className="mono">{p.days_held}d</td>
+                    <td className="mono">{p.entry_price.toFixed(2)}</td>
+                    <td className="mono">
+                      {p.last_price ? p.last_price.toFixed(2) : "-"}
+                    </td>
+                    <td className="mono" style={{ color: pnlColor(p.pnl) }}>
+                      {formatINR(p.pnl)}
+                    </td>
+                    <td className="mono" style={{ color: pnlColor(p.pnl_pct) }}>
+                      {p.pnl_pct.toFixed(2)}%
+                    </td>
+                    <td className="mono">
+                      {p.stop_loss ? p.stop_loss.toFixed(2) : "-"}
+                    </td>
+                    <td className="mono">
+                      {p.target ? p.target.toFixed(2) : "-"}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
       </Section>
+
+      {/* Strategy Playbook & Risk Overrides */}
+      {playbook && (
+        <Section
+          title="Strategy Playbook & Risk Overrides"
+          subtitle={`${playbook.rules.length}/12 active rules · ${Object.keys(playbook.risk_overrides).length} overrides`}
+          defaultOpen={false}
+        >
+          {Object.keys(playbook.risk_overrides).length > 0 && (
+            <div
+              style={{
+                padding: "0.6rem 0.8rem",
+                marginBottom: "0.75rem",
+                borderRadius: 6,
+                border: "1px solid var(--border)",
+                fontSize: "0.8rem",
+              }}
+            >
+              <strong>Active Risk Overrides</strong>
+              {playbook.overrides_expires_at && (
+                <span style={{ color: "var(--muted)", marginLeft: 8 }}>
+                  (expires {playbook.overrides_expires_at})
+                </span>
+              )}
+              <div className="mono" style={{ marginTop: 4 }}>
+                {Object.entries(playbook.risk_overrides)
+                  .map(([k, v]) => `${k}=${v}`)
+                  .join("  ·  ")}
+              </div>
+            </div>
+          )}
+          {playbook.rules.length === 0 ? (
+            <Empty>No active playbook rules</Empty>
+          ) : (
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Rule</th>
+                  <th>Review By</th>
+                </tr>
+              </thead>
+              <tbody>
+                {playbook.rules.map((r) => (
+                  <tr key={r.id}>
+                    <td className="mono" style={{ fontWeight: 700 }}>{r.id}</td>
+                    <td style={{ fontSize: "0.82rem", lineHeight: 1.4 }}>
+                      <div>{r.text}</div>
+                      {r.evidence && (
+                        <div style={{ fontSize: "0.72rem", color: "var(--muted)", marginTop: 2 }}>
+                          Evidence: {r.evidence}
+                        </div>
+                      )}
+                    </td>
+                    <td className="mono" style={{ fontSize: "0.75rem", whiteSpace: "nowrap" }}>
+                      {r.review_by || "-"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </Section>
+      )}
 
       {/* Trade History — every paper trade across all dates, newest first */}
       <Section
@@ -339,9 +499,11 @@ export default function Dashboard() {
               <tr>
                 <th>Time</th>
                 <th>Agent</th>
+                <th>Model</th>
+                <th>Trigger</th>
+                <th>Tools</th>
                 <th>Status</th>
                 <th>Duration</th>
-                <th>Summary</th>
               </tr>
             </thead>
             <tbody>
@@ -349,11 +511,13 @@ export default function Dashboard() {
                 <tr key={a.id}>
                   <td className="mono">{a.started_at.split(" ")[1]?.slice(0, 5)}</td>
                   <td style={{ fontWeight: 600 }}>{a.agent_name}</td>
+                  <td style={{ fontSize: "0.78rem" }}>{formatModelName(a.model)}</td>
+                  <td style={{ fontSize: "0.75rem", color: "var(--muted)" }}>
+                    {a.trigger_reason || "-"}
+                  </td>
+                  <td className="mono">{a.tool_calls_count ?? "-"}</td>
                   <td><StatusTag status={a.status} /></td>
                   <td className="mono">{a.duration_seconds?.toFixed(1)}s</td>
-                  <td style={{ fontSize: "0.8rem", maxWidth: 300, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {a.error_message || a.output_summary?.slice(0, 100) || "-"}
-                  </td>
                 </tr>
               ))}
             </tbody>
@@ -373,7 +537,7 @@ export default function Dashboard() {
                 <th>Model</th>
                 <th>Type</th>
                 <th>Tokens</th>
-                <th>Cost</th>
+                <th>Cache</th>
                 <th>Latency</th>
                 <th>Status</th>
               </tr>
@@ -382,10 +546,12 @@ export default function Dashboard() {
               {llmCalls.map((c) => (
                 <tr key={c.call_id}>
                   <td className="mono">{c.timestamp.split(" ")[1]?.slice(0, 5)}</td>
-                  <td>{c.model.includes("opus") ? "Opus" : c.model.includes("sonnet") ? "Sonnet" : "Haiku"}</td>
+                  <td>{formatModelName(c.model)}</td>
                   <td>{c.call_type}</td>
                   <td className="mono">{(c.input_tokens + c.output_tokens).toLocaleString()}</td>
-                  <td className="mono">${c.total_cost_usd.toFixed(4)}</td>
+                  <td className="mono">
+                    {c.cache_read_tokens ? c.cache_read_tokens.toLocaleString() : "-"}
+                  </td>
                   <td className="mono">{(c.latency_ms / 1000).toFixed(1)}s</td>
                   <td><StatusTag status={c.status} /></td>
                 </tr>
@@ -503,13 +669,16 @@ function Section({
   const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
-    try {
-      const stored = localStorage.getItem(storageKey);
-      if (stored !== null) setOpen(stored === "1");
-    } catch {
-      // localStorage unavailable (private mode, SSR mismatch) — keep default
-    }
-    setHydrated(true);
+    const timer = setTimeout(() => {
+      try {
+        const stored = localStorage.getItem(storageKey);
+        if (stored !== null) setOpen(stored === "1");
+      } catch {
+        // localStorage unavailable (private mode, SSR mismatch) — keep default
+      }
+      setHydrated(true);
+    }, 0);
+    return () => clearTimeout(timer);
   }, [storageKey]);
 
   const toggle = () => {

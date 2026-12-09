@@ -79,7 +79,7 @@ class TestExecuteOrder:
         assert result["status"] == "OPEN"
 
     def test_limit_buy_fills_at_ltp(self, broker):
-        # LTP is 2500, limit at 2600 should fill
+        # LTP is 2500, limit at 2600 should fill at inside market LTP (2500), not 2600
         result = broker.execute_order({
             "symbol": "RELIANCE",
             "exchange": "NSE",
@@ -90,7 +90,7 @@ class TestExecuteOrder:
             "product": "CNC",
         })
         assert result["status"] == "COMPLETE"
-        assert result["fill_price"] == 2600
+        assert result["fill_price"] == 2500.0
 
     def test_sl_order_registered(self, broker):
         result = broker.execute_order({

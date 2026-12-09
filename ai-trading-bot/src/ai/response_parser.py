@@ -127,7 +127,7 @@ class ResponseParser:
             return None
 
         action = raw.get("action", "").upper()
-        if action not in ("BUY", "SELL", "HOLD", "EXIT", "NO_ACTION", "MODIFY"):
+        if action not in ("BUY", "SELL", "HOLD", "EXIT", "NO_ACTION", "MODIFY", "CANCEL"):
             logger.warning(f"Invalid action: {action}")
             return None
 

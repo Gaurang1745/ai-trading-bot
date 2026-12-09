@@ -1,89 +1,88 @@
 """
-Risk Monitor Agent.
-Runs every 30 min during market hours to analyze portfolio-level risk.
-Can tighten guardrail parameters via risk_config.yaml.
+Threshold-Triggered Risk Critic Agent (Antigravity CLI + Gemini 4 Neon).
+
+Unlike v1 (which spawned an Opus subprocess 14x/day to log 'HOLD'),
+this agent is invoked ONLY when deterministic risk checks fire
+(e.g., intraday drawdown > 1.5%, sector concentration > 25%, VIX spike > 10%).
 """
+
+from __future__ import annotations
 
 import json
 import logging
 import os
 from datetime import datetime
 
-from src.agents.subprocess_runner import AgentSubprocessRunner, AgentRun
+from src.agents.agy_runner import AgyAgentRunner, AgyAgentRun
 
 logger = logging.getLogger(__name__)
 
 
 class RiskMonitorAgent:
-    """Analyzes portfolio risk and can tighten guardrails."""
+    """Threshold-triggered portfolio risk critic backed by Antigravity CLI."""
 
-    def __init__(self, runner: AgentSubprocessRunner, config: dict):
+    def __init__(self, runner: AgyAgentRunner, config: dict):
         self.runner = runner
         self.config = config
-        self._project_root = os.path.dirname(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        )
-        self._prompts_dir = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "prompts"
-        )
+        agy_cfg = config.get("agy", {})
+        models_cfg = agy_cfg.get("models", {})
+        self.model = models_cfg.get("risk_critic", agy_cfg.get("default_model", "gemini-4-neon-high"))
+        self._schemas_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schemas")
+        self._outputs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
 
-    def run(self) -> AgentRun:
-        """Run risk assessment."""
-        date_str = datetime.now().strftime("%Y-%m-%d")
-        time_str = datetime.now().strftime("%H%M")
-        output_dir = self.runner.get_output_dir(date_str)
-        output_path = os.path.join(output_dir, f"risk_assessment_{time_str}.json")
+    def run(self, trigger_reason: str = "risk_threshold", risk_metrics: dict | None = None) -> AgyAgentRun:
+        """Run a focused risk audit for the fired threshold."""
+        now = datetime.now()
+        date_str = now.strftime("%Y-%m-%d")
+        time_str = now.strftime("%H%M")
+        schema_path = os.path.join(self._schemas_dir, "risk_critic.json")
 
-        db_path = os.path.join(
-            self._project_root,
-            self.config.get("database", {}).get("path", "data/trading_bot.db"),
-        )
-        risk_config_path = os.path.join(
-            self._project_root, "src", "agents", "risk_config.yaml"
-        )
-
-        prompt_template = self._load_prompt()
+        metrics_json = json.dumps(risk_metrics or {}, indent=2, default=str)
         prompt = (
-            prompt_template
-            .replace("{db_path}", db_path)
-            .replace("{risk_config_path}", risk_config_path)
-            .replace("{output_path}", output_path)
+            f"Risk Critic Triggered at {now.strftime('%Y-%m-%d %H:%M:%S IST')}\n"
+            f"Trigger: {trigger_reason}\n"
+            f"Snapshot Metrics:\n{metrics_json}\n\n"
+            "Inspect get_portfolio_state(), get_thesis_journal(), get_playbook(), and get_trade_history(days=2). "
+            "If warranted, adjust time-bounded overrides via update_risk_overrides(..., agent_name='risk_critic'); "
+            "otherwise leave overrides unchanged or revert stale ones. Return your concise JSON assessment."
         )
 
-        return self.runner.run_agent(
-            agent_name="risk_monitor",
+        run = self.runner.run_agent(
+            agent_name="risk-critic",
             prompt=prompt,
-            model="claude-opus-4-7[1M]",
-            output_file=output_path,
-            timeout_seconds=900,
-            max_turns=50,
-            effort="max",
+            model=self.model,
+            json_schema=schema_path if os.path.exists(schema_path) else None,
+            timeout_seconds=300,
+            trigger_reason=trigger_reason,
+            call_type="RISK_CRITIC",
         )
+
+        # Save JSON output for dashboard Agent Outputs browser
+        if run.structured_output:
+            out_dir = os.path.join(self._outputs_dir, date_str)
+            os.makedirs(out_dir, exist_ok=True)
+            out_path = os.path.join(out_dir, f"risk_assessment_{time_str}.json")
+            try:
+                with open(out_path, "w", encoding="utf-8") as f:
+                    json.dump(run.structured_output, f, indent=2)
+            except Exception as e:
+                logger.warning(f"Failed writing {out_path}: {e}")
+
+        return run
 
     def get_latest_assessment(self) -> dict | None:
-        """Read the most recent risk assessment for today."""
         date_str = datetime.now().strftime("%Y-%m-%d")
-        output_dir = self.runner.get_output_dir(date_str)
-
-        if not os.path.exists(output_dir):
+        out_dir = os.path.join(self._outputs_dir, date_str)
+        if not os.path.exists(out_dir):
             return None
-
-        # Find the latest risk assessment file
-        risk_files = sorted([
-            f for f in os.listdir(output_dir)
-            if f.startswith("risk_assessment_") and f.endswith(".json")
-        ], reverse=True)
-
-        if risk_files:
+        files = sorted(
+            [f for f in os.listdir(out_dir) if f.startswith("risk_assessment_") and f.endswith(".json")],
+            reverse=True,
+        )
+        if files:
             try:
-                with open(os.path.join(output_dir, risk_files[0]), "r") as f:
+                with open(os.path.join(out_dir, files[0]), "r", encoding="utf-8") as f:
                     return json.load(f)
             except Exception as e:
-                logger.warning(f"Failed to read risk assessment: {e}")
-
+                logger.warning(f"Failed reading risk assessment: {e}")
         return None
-
-    def _load_prompt(self) -> str:
-        path = os.path.join(self._prompts_dir, "risk_monitor.md")
-        with open(path, "r") as f:
-            return f.read()

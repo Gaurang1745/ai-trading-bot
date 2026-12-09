@@ -55,17 +55,18 @@ class TelegramNotifier:
             logger.error(f"Telegram send error: {e}")
             return False
 
-    def send_trade_alert(self, trade: dict) -> bool:
-        """Send a trade execution alert."""
-        side = trade.get("transaction_type", "?")
-        symbol = trade.get("symbol", "?")
-        qty = trade.get("quantity", "?")
-        price = trade.get("fill_price") or trade.get("price", "?")
-        product = trade.get("product", "?")
-        sl = trade.get("stop_loss", "N/A")
-        target = trade.get("target", "N/A")
-        confidence = trade.get("confidence", "N/A")
-        reasoning = trade.get("reasoning", "")[:150]
+    def send_trade_alert(self, trade: dict = None, **kwargs) -> bool:
+        """Send a trade execution alert (accepts either a dict or keyword args)."""
+        payload = trade if isinstance(trade, dict) else kwargs
+        side = payload.get("transaction_type", payload.get("action", "?"))
+        symbol = payload.get("symbol", "?")
+        qty = payload.get("quantity", "?")
+        price = payload.get("fill_price") or payload.get("price", "?")
+        product = payload.get("product", payload.get("order_type", "?"))
+        sl = payload.get("stop_loss", "N/A")
+        target = payload.get("target", "N/A")
+        confidence = payload.get("confidence", "N/A")
+        reasoning = str(payload.get("reasoning", ""))[:150]
 
         msg = (
             f"<b>TRADE EXECUTED</b>\n"
@@ -86,8 +87,10 @@ class TelegramNotifier:
         )
         return self.send_message(msg)
 
-    def send_daily_summary(self, summary: dict) -> bool:
-        """Send end-of-day P&L summary."""
+    def send_daily_summary(self, summary) -> bool:
+        """Send end-of-day P&L summary (accepts dict or pre-formatted str)."""
+        if isinstance(summary, str):
+            return self.send_message(summary)
         msg = (
             f"<b>DAILY SUMMARY - Day {summary.get('day_number', '?')}</b>\n"
             f"P&L: {summary.get('daily_pnl', 0):+.2f} "
@@ -103,9 +106,9 @@ class TelegramNotifier:
         )
         return self.send_message(msg)
 
-    def send_error_alert(self, error_type: str, details: str) -> bool:
+    def send_error_alert(self, error_type: str, details: str = "") -> bool:
         """Send a system error alert."""
-        msg = f"<b>ERROR: {error_type}</b>\n{details[:500]}"
+        msg = f"<b>ERROR: {error_type}</b>\n{str(details)[:500]}" if details else f"<b>ALERT</b>\n{str(error_type)[:500]}"
         return self.send_message(msg)
 
     def send_loss_limit_alert(self, current_loss: float,
@@ -128,9 +131,11 @@ class TelegramNotifier:
         )
         return self.send_message(msg)
 
-    def send_mis_exit_alert(self, stage: int, symbol: str,
-                             details: str) -> bool:
-        """Alert for MIS auto-exit stages."""
+    def send_mis_exit_alert(self, stage, symbol: str = "",
+                             details: str = "") -> bool:
+        """Alert for MIS auto-exit stages (accepts either (msg,) or (stage, symbol, details))."""
+        if not symbol and not details:
+            return self.send_message(f"<b>MIS EXIT</b>\n{stage}")
         msg = (
             f"<b>MIS EXIT Stage {stage}</b>\n"
             f"Symbol: {symbol}\n"

@@ -37,7 +37,13 @@ from src.trading.mis_exit import MISAutoExitEngine
 from src.trading.sl_health_check import SLHealthCheck
 from src.trading.performance import PerformanceTracker
 
-# Phase 5: Orchestrator + Entry Point
+# Phase 5: Orchestrator, v2 MCP & Antigravity Agents
+from src.notifications.email_notifier import EmailNotifier, create_email_notifier
+from src.agents.playbook import PlaybookManager
+from src.agents.quota_guard import QuotaGuard
+from src.agents.agy_runner import AgyAgentRunner, AgyPersistentSession
+from src.agents.portfolio_manager_agent import PortfolioManagerAgent
+from src.mcp.trading_server import TradingToolbox, TradingMCPServer
 from src.orchestrator import Orchestrator
 
 print("All Phase 1-5 modules import successfully!")

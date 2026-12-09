@@ -1,0 +1,38 @@
+# Bounded Strategy Playbook (Experiment 2 — Clean Slate)
+# Managed autonomously by the EOD Strategy Reviewer via MCP tools.
+# Hard cap: 12 active rules, max 280 chars per rule, auto-expires on review_by.
+
+version: 2
+updated_at: "2026-12-09 00:00:00"
+rules:
+  - id: R01
+    text: "Scale position size to conviction within the 0.5% per-name risk budget: 0.60-0.65 -> 3-5%, 0.66-0.69 -> 5-7%, 0.70-0.74 -> 7-10%, 0.75+ -> 10-12%. Tighten SL rather than defaulting every trade to 5%."
+    evidence: "Experiment 1 calibration lesson: flat 5% sizing wasted conviction signal."
+    added_at: "2026-12-09"
+    updated_at: "2026-12-09"
+    review_by: "2027-01-09"
+  - id: R02
+    text: "Respect your own stop-loss: never panic-exit a position solely because CMP is near SL. Only exit pre-SL when a genuinely NEW post-entry fact breaks the written thesis invalidation trigger."
+    evidence: "Experiment 1 Day-12 lesson: 5 pre-SL panic exits on intact theses caused largest single-day loss."
+    added_at: "2026-12-09"
+    updated_at: "2026-12-09"
+    review_by: "2027-01-09"
+  - id: R03
+    text: "Avoid correlated theme stacking: admit at most 1 new position in a macro cluster (rate-sensitive BFSI, Power, Oil-sensitive) where you already hold exposure, and cap any cluster near 20%."
+    evidence: "Experiment 1 Day-5 lesson: stacking 3 Power breakouts in 92 min concentrated tail risk."
+    added_at: "2026-12-09"
+    updated_at: "2026-12-09"
+    review_by: "2027-01-09"
+  - id: R04
+    text: "Treat unresolved governance or regulatory overhangs (SFIO/SEBI/RBI/USFDA Form 483/accounting probes) as automatic NO_ACTION on new entries, regardless of short-term chart momentum."
+    evidence: "Experiment 1 Day-5 lesson: INDUSINDBK bought before scanning active SFIO/SEBI overhang."
+    added_at: "2026-12-09"
+    updated_at: "2026-12-09"
+    review_by: "2027-01-09"
+  - id: R05
+    text: "Before any new entry, verify live LTP via get_stock_pack and run simulate_order. Never trade on remembered prices, and never emit an order whose reasoning concludes defer/skip."
+    evidence: "Experiment 1 Day-15 lesson: unverified stale price caused MCX blowout."
+    added_at: "2026-12-09"
+    updated_at: "2026-12-09"
+    review_by: "2027-01-09"
+retired_rules: []

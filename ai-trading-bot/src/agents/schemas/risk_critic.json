@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "timestamp": { "type": "string" },
+    "risk_level": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"] },
+    "trigger_diagnosed": { "type": "string" },
+    "findings": { "type": "array", "items": { "type": "string" } },
+    "actions_taken": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": ["risk_level", "trigger_diagnosed", "findings", "actions_taken"]
+}

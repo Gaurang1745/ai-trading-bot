@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "properties": {
+    "date": { "type": "string" },
+    "sentiment": { "type": "string", "enum": ["POSITIVE", "NEGATIVE", "MIXED", "NEUTRAL"] },
+    "brief_summary": { "type": "string" },
+    "events_saved": { "type": "integer" },
+    "key_themes": { "type": "array", "items": { "type": "string" } },
+    "risk_flags": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": ["date", "sentiment", "brief_summary"]
+}

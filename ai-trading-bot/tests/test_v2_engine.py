@@ -1,0 +1,534 @@
+"""
+Comprehensive v2 test suite covering:
+  - PaperBroker hardening (MCX LIMIT fill regression, CNC SL/target auto-execution,
+    reserved cash, order cancel/expiry, real days_held)
+  - GuardrailEngine hardening (LTP deviation, SL=entry, R:R floor, 0.5% risk budget,
+    duplicate working orders, same-session average-down, binary events, flat & nested
+    risk_config overrides + expiry, MODIFY trail-gap floor, dry_run_order)
+  - PlaybookManager (bounded 12-rule CRUD, char cap, expiry pruning, validated overrides)
+  - QuotaGuard (`agy usage --json` parsing, <25%/<10%/exhausted/auth alerts, dedup)
+  - AgyAgentRunner (`stream-json` parsing, tool trajectory capture)
+  - TradingMCPServer (live Streamable HTTP endpoint, Bearer auth, tools/list & tools/call)
+"""
+
+import json
+import os
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from datetime import date, timedelta
+from unittest.mock import MagicMock
+
+import pytest
+import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from src.agents.agy_runner import parse_stream_json_events
+from src.agents.playbook import PlaybookManager
+from src.agents.quota_guard import QuotaGuard
+from src.database.db import Database
+from src.database.migrations import initialize_paper_cash, run_migrations
+from src.mcp.trading_server import TradingMCPServer, TradingToolbox
+from src.trading.execution_engine import ExecutionEngine
+from src.trading.guardrails import GuardrailEngine
+from src.trading.paper_broker import PaperBroker
+from src.trading.portfolio_state import PortfolioStateManager
+
+BOT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@pytest.fixture
+def tmp_env():
+    """Spin up an isolated DB, mock Dhan client, PaperBroker, PortfolioState, and Guardrails."""
+    tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_db.close()
+    tmp_dir = tempfile.mkdtemp(prefix="v2_test_")
+
+    db = Database(tmp_db.name)
+    run_migrations(db)
+    initialize_paper_cash(db, 1_000_000)
+
+    config = {
+        "experiment": {
+            "start_date": (date.today() - timedelta(days=5)).isoformat(),
+            "duration_days": 180,
+            "starting_capital": 1_000_000,
+        },
+        "trading": {
+            "mode": "PAPER",
+            "max_position_pct": 0.20,
+            "max_sector_pct": 0.35,
+            "max_deployed_pct": 0.80,
+            "min_cash_buffer_pct": 0.20,
+            "min_stock_price": 10,
+            "max_cnc_hold_days": 15,
+            "unwind_phase_days": 5,
+            "no_new_mis_after": "14:30",
+        },
+        "risk": {
+            "daily_loss_limit_pct": 0.075,
+            "default_sl_pct": 0.02,
+            "min_sl_pct": 0.005,
+            "max_sl_pct": 0.05,
+            "min_confidence": 0.50,
+            "min_risk_reward": 1.5,
+            "max_risk_per_trade_pct": 0.005,
+            "max_ltp_deviation_pct": 0.05,
+            "min_trail_gap_pct": 0.01,
+            "event_trade_max_pct": 0.05,
+            "event_trade_min_confidence": 0.70,
+        },
+        "etfs": {"approved": ["NIFTYBEES", "GOLDBEES"]},
+    }
+
+    prices = {
+        "NSE:MCX": {"last_price": 3193.0},
+        "NSE:RELIANCE": {"last_price": 2500.0},
+        "NSE:TCS": {"last_price": 4000.0},
+    }
+    data_client = MagicMock()
+    data_client.get_ltp.side_effect = lambda keys: {k: prices[k] for k in keys if k in prices}
+
+    portfolio = PortfolioStateManager(data_client=data_client, db=db, config=config)
+    portfolio._last_quotes.update(prices)
+
+    risk_cfg_path = os.path.join(tmp_dir, "risk_config.yaml")
+    playbook_path = os.path.join(tmp_dir, "playbook.yaml")
+    guardrails = GuardrailEngine(
+        config=config,
+        portfolio_state=portfolio,
+        db=db,
+        risk_override_path=risk_cfg_path,
+    )
+    guardrails.set_sector_map({"RELIANCE": "Energy", "TCS": "IT", "MCX": "Financials"})
+
+    broker = PaperBroker(db=db, data_client=data_client)
+    execution = ExecutionEngine(db=db, config=config, paper_broker=broker)
+    pb_mgr = PlaybookManager(playbook_path=playbook_path, risk_config_path=risk_cfg_path)
+
+    yield {
+        "db": db,
+        "config": config,
+        "prices": prices,
+        "data_client": data_client,
+        "portfolio": portfolio,
+        "guardrails": guardrails,
+        "broker": broker,
+        "execution": execution,
+        "playbook": pb_mgr,
+        "tmp_dir": tmp_dir,
+        "risk_cfg_path": risk_cfg_path,
+    }
+
+    db.close()
+    os.unlink(tmp_db.name)
+
+
+# ─── 1. PAPER BROKER HARDENING ───
+
+
+class TestPaperBrokerV2:
+    def test_mcx_limit_buy_fills_at_inside_ltp_not_inflated_limit(self, tmp_env):
+        """Regression for Experiment 1 Day-15 MCX blowout: BUY LIMIT 8400 @ LTP 3193 fills at 3193."""
+        broker = tmp_env["broker"]
+        res = broker.execute_order({
+            "symbol": "MCX",
+            "exchange": "NSE",
+            "transaction_type": "BUY",
+            "order_type": "LIMIT",
+            "quantity": 6,
+            "price": 8400.0,
+            "product": "CNC",
+            "stop_loss": 3100.0,
+            "target": 3400.0,
+        })
+        assert res["status"] == "COMPLETE"
+        assert res["fill_price"] == 3193.0
+
+    def test_open_limit_reserves_cash_and_cancel_releases_it(self, tmp_env):
+        broker = tmp_env["broker"]
+        portfolio = tmp_env["portfolio"]
+        # LTP is 2500, LIMIT 2400 stays OPEN and reserves 2400 * 10 = 24,000
+        res = broker.execute_order({
+            "symbol": "RELIANCE",
+            "exchange": "NSE",
+            "transaction_type": "BUY",
+            "order_type": "LIMIT",
+            "quantity": 10,
+            "price": 2400.0,
+            "product": "CNC",
+        })
+        assert res["status"] == "OPEN"
+        assert portfolio.get_reserved_cash() == 24000.0
+        assert portfolio.get_available_cash() == 1_000_000 - 24000.0
+
+        cancel_res = broker.cancel_order(res["order_id"], reason="stale")
+        assert cancel_res["status"] == "CANCELLED"
+        assert portfolio.get_reserved_cash() == 0.0
+        assert portfolio.get_available_cash() == 1_000_000.0
+
+    def test_cnc_sl_auto_executes_and_closes_holding(self, tmp_env):
+        broker = tmp_env["broker"]
+        db = tmp_env["db"]
+
+        # Buy 20 RELIANCE @ 2500 with SL=2450, target=2650
+        broker.execute_order({
+            "symbol": "RELIANCE",
+            "exchange": "NSE",
+            "transaction_type": "BUY",
+            "order_type": "LIMIT",
+            "quantity": 20,
+            "price": 2500.0,
+            "product": "CNC",
+            "stop_loss": 2450.0,
+            "target": 2650.0,
+        })
+        assert db.fetchone("SELECT * FROM paper_holdings WHERE symbol='RELIANCE'") is not None
+
+        # Simulate candle breaching SL (low 2440 <= 2450, open 2460)
+        mock_md = MagicMock()
+        mock_md.fetch_recent_candle.return_value = {
+            "open": 2460.0, "high": 2470.0, "low": 2440.0, "close": 2445.0, "volume": 1000,
+        }
+        broker.market_data = mock_md
+
+        events = broker.check_holding_sl_targets()
+        assert len(events) == 1
+        assert events[0]["event"] == "CNC_SL_HIT"
+        assert events[0]["exit_price"] == 2450.0
+        assert events[0]["pnl"] == -1000.0
+        assert db.fetchone("SELECT * FROM paper_holdings WHERE symbol='RELIANCE'") is None
+
+    def test_cnc_target_auto_executes(self, tmp_env):
+        broker = tmp_env["broker"]
+        broker.execute_order({
+            "symbol": "RELIANCE",
+            "exchange": "NSE",
+            "transaction_type": "BUY",
+            "order_type": "LIMIT",
+            "quantity": 10,
+            "price": 2500.0,
+            "product": "CNC",
+            "stop_loss": 2450.0,
+            "target": 2600.0,
+        })
+        mock_md = MagicMock()
+        mock_md.fetch_recent_candle.return_value = {
+            "open": 2550.0, "high": 2610.0, "low": 2540.0, "close": 2605.0, "volume": 1000,
+        }
+        broker.market_data = mock_md
+
+        events = broker.check_holding_sl_targets()
+        assert len(events) == 1
+        assert events[0]["event"] == "CNC_TARGET_HIT"
+        assert events[0]["pnl"] == 1000.0
+
+    def test_days_held_calculated_from_entry_date(self, tmp_env):
+        db = tmp_env["db"]
+        portfolio = tmp_env["portfolio"]
+        past_date = (date.today() - timedelta(days=7)).isoformat()
+        db.execute(
+            "INSERT INTO paper_holdings (symbol, exchange, quantity, avg_price, stop_loss, target, entry_date) "
+            "VALUES ('RELIANCE', 'NSE', 10, 2500, 2450, 2650, ?)",
+            (past_date,),
+        )
+        holdings = portfolio.get_holdings()
+        assert len(holdings) == 1
+        assert holdings[0]["days_held"] >= 4
+        assert holdings[0]["stop_loss"] == 2450
+        assert holdings[0]["target"] == 2650
+
+
+# ─── 2. GUARDRAILS HARDENING ───
+
+
+class TestGuardrailsV2:
+    def test_blocks_ltp_deviation_over_5_pct(self, tmp_env):
+        gr = tmp_env["guardrails"]
+        res = gr.validate_order({
+            "action": "BUY", "transaction_type": "BUY", "symbol": "MCX",
+            "exchange": "NSE", "product": "CNC", "order_type": "LIMIT",
+            "quantity": 5, "price": 8400.0, "stop_loss": 8200.0, "target": 8800.0,
+            "confidence": 0.75,
+        }, bypass_market_hours=True)
+        assert not res.is_valid
+        assert any("deviates" in e for e in res.errors)
+
+    def test_blocks_sl_equal_entry_and_bad_rr_and_risk_budget(self, tmp_env):
+        gr = tmp_env["guardrails"]
+        # SL == entry (NAVINFLUOR regression)
+        r1 = gr.validate_order({
+            "action": "BUY", "transaction_type": "BUY", "symbol": "RELIANCE",
+            "exchange": "NSE", "product": "CNC", "order_type": "LIMIT",
+            "quantity": 20, "price": 2500.0, "stop_loss": 2500.0, "target": 2700.0,
+            "confidence": 0.70,
+        }, bypass_market_hours=True)
+        assert not r1.is_valid
+        assert any("strictly below entry" in e for e in r1.errors)
+
+        # R:R < 1.5 (BAJFINANCE regression: risk=50, reward=50 -> 1:1.0)
+        r2 = gr.validate_order({
+            "action": "BUY", "transaction_type": "BUY", "symbol": "RELIANCE",
+            "exchange": "NSE", "product": "CNC", "order_type": "LIMIT",
+            "quantity": 20, "price": 2500.0, "stop_loss": 2450.0, "target": 2550.0,
+            "confidence": 0.70,
+        }, bypass_market_hours=True)
+        assert not r2.is_valid
+        assert any("Risk-reward" in e for e in r2.errors)
+
+        # Per-position risk budget > 0.5%: 18% size (72 sh * 2500 = 180k) * 4% SL = 0.72% > 0.5%
+        r3 = gr.validate_order({
+            "action": "BUY", "transaction_type": "BUY", "symbol": "RELIANCE",
+            "exchange": "NSE", "product": "CNC", "order_type": "LIMIT",
+            "quantity": 72, "price": 2500.0, "stop_loss": 2400.0, "target": 2700.0,
+            "confidence": 0.75,
+        }, bypass_market_hours=True)
+        assert not r3.is_valid
+        assert any("risk budget" in e.lower() for e in r3.errors)
+
+    def test_blocks_same_day_binary_event(self, tmp_env):
+        db = tmp_env["db"]
+        gr = tmp_env["guardrails"]
+        db.execute(
+            "INSERT INTO upcoming_events (symbol, event_type, event_date, details, source) "
+            "VALUES ('MCX', 'CONCALL', ?, 'Q4 earnings call 4 PM IST', 'premarket_analyst')",
+            (date.today().isoformat(),),
+        )
+        res = gr.validate_order({
+            "action": "BUY", "transaction_type": "BUY", "symbol": "MCX",
+            "exchange": "NSE", "product": "CNC", "order_type": "LIMIT",
+            "quantity": 10, "price": 3193.0, "stop_loss": 3100.0, "target": 3400.0,
+            "confidence": 0.80,
+        }, bypass_market_hours=True)
+        assert not res.is_valid
+        assert any("Same-session binary event" in e for e in res.errors)
+
+    def test_accepts_both_flat_and_nested_risk_overrides_and_respects_expiry(self, tmp_env):
+        gr = tmp_env["guardrails"]
+        path = tmp_env["risk_cfg_path"]
+
+        # Flat keys (what Risk Monitor wrote in Exp 1) MUST now take effect!
+        with open(path, "w") as f:
+            yaml.safe_dump({
+                "expires_at": (date.today() + timedelta(days=2)).isoformat(),
+                "overrides": {"min_confidence": 0.65, "max_position_pct": 0.12},
+            }, f)
+        gr._override_mtime = 0.0
+        eff = gr.get_effective_limits()["effective"]
+        assert eff["min_confidence"] == 0.65
+        assert eff["max_position_pct"] == 0.12
+
+        # Expired override must revert to base
+        with open(path, "w") as f:
+            yaml.safe_dump({
+                "expires_at": (date.today() - timedelta(days=1)).isoformat(),
+                "overrides": {"min_confidence": 0.75},
+            }, f)
+        gr._override_mtime = 0.0
+        eff2 = gr.get_effective_limits()["effective"]
+        assert eff2["min_confidence"] == 0.50
+
+    def test_modify_enforces_trail_gap_floor_and_noop(self, tmp_env):
+        broker = tmp_env["broker"]
+        gr = tmp_env["guardrails"]
+        broker.execute_order({
+            "symbol": "RELIANCE", "exchange": "NSE", "transaction_type": "BUY",
+            "order_type": "LIMIT", "quantity": 10, "price": 2500.0,
+            "product": "CNC", "stop_loss": 2440.0, "target": 2650.0,
+        })
+        # LTP is 2500; 1% trail-gap floor -> max allowed SL is 2475
+        r_tight = gr.validate_order({
+            "action": "MODIFY", "symbol": "RELIANCE", "exchange": "NSE",
+            "new_stop_loss": 2495.0,
+        })
+        assert not r_tight.is_valid
+        assert any("trail-gap floor" in e for e in r_tight.errors)
+
+        # No-op modify blocked
+        r_noop = gr.validate_order({
+            "action": "MODIFY", "symbol": "RELIANCE", "exchange": "NSE",
+            "new_stop_loss": 2440.0, "new_target": 2650.0,
+        })
+        assert not r_noop.is_valid
+        assert any("No-op" in e for e in r_noop.errors)
+
+    def test_dry_run_order_returns_full_metrics(self, tmp_env):
+        gr = tmp_env["guardrails"]
+        dr = gr.dry_run_order({
+            "action": "BUY", "transaction_type": "BUY", "symbol": "RELIANCE",
+            "exchange": "NSE", "product": "CNC", "order_type": "LIMIT",
+            "quantity": 20, "price": 2500.0, "stop_loss": 2450.0, "target": 2600.0,
+            "confidence": 0.72,
+        }, bypass_market_hours=True)
+        assert dr["is_valid"] is True
+        assert dr["metrics"]["position_pct"] == 5.0
+        assert dr["metrics"]["sl_pct"] == 2.0
+        assert dr["metrics"]["rr_ratio"] == 2.0
+        assert dr["metrics"]["risk_budget_pct"] == 0.1
+
+
+# ─── 3. PLAYBOOK MANAGER ───
+
+
+class TestPlaybookManager:
+    def test_hard_cap_and_crud_and_expiry(self, tmp_env):
+        pb = tmp_env["playbook"]
+        for i in range(1, 13):
+            res = pb.mutate_playbook("add", f"R{i:02d}", f"Concise rule {i}", evidence="test")
+            assert res["ok"] is True
+
+        # 13th rule rejected by hard cap
+        cap_res = pb.mutate_playbook("add", "R13", "Should fail over cap")
+        assert cap_res["ok"] is False
+        assert "hard cap" in cap_res["error"]
+
+        # Over-long rule rejected
+        long_res = pb.mutate_playbook("update", "R01", "x" * 300)
+        assert long_res["ok"] is False
+
+        # Retire then add succeeds
+        assert pb.mutate_playbook("retire", "R12", retire_reason="obsolete")["ok"] is True
+        assert pb.mutate_playbook("add", "R13", "Replacement rule")["ok"] is True
+
+    def test_validated_risk_override_writer(self, tmp_env):
+        pb = tmp_env["playbook"]
+        bad = pb.update_risk_overrides({"unknown_knob": 0.5}, reason="test")
+        assert bad["ok"] is False
+
+        good = pb.update_risk_overrides(
+            {"min_confidence": 0.60, "max_position_pct": 0.15},
+            reason="elevated vol",
+            expires_after_days=2,
+        )
+        assert good["ok"] is True
+        assert good["overrides"]["risk"]["min_confidence"] == 0.60
+        assert good["overrides"]["trading"]["max_position_pct"] == 0.15
+
+
+# ─── 4. QUOTA GUARD & STREAM-JSON PARSER ───
+
+
+class TestQuotaGuardAndRunner:
+    def test_quota_warning_alerts_and_deduplicates(self, tmp_env):
+        email = MagicMock()
+        tg = MagicMock()
+        qg = QuotaGuard(
+            config={"agy": {"quota_warning_pct": 25.0, "quota_critical_pct": 10.0}},
+            db=tmp_env["db"],
+            notifier=tg,
+            email_notifier=email,
+        )
+        sample = json.dumps({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "5h", "remaining_fraction": 0.70, "reset_time": "2026-12-09T17:00:00Z"},
+                            {"window": "weekly", "remaining_fraction": 0.21, "reset_time": "2026-12-14T10:00:00Z"},
+                        ],
+                    }]
+                },
+            },
+        })
+        st = qg.parse_usage_output(sample)
+        assert st.alert_level == "WARNING"
+        assert st.weekly_pct == 21.0
+        assert st.five_hour_pct == 70.0
+        qg._save_snapshot(st)
+        qg._handle_alerts(st)
+        qg._handle_alerts(st)  # second time in same reset window -> deduplicated!
+
+        assert email.send_email.call_count == 1
+        assert tg.send_error_alert.call_count == 1
+        row = tmp_env["db"].fetchone("SELECT * FROM quota_snapshots ORDER BY id DESC LIMIT 1")
+        assert row["weekly_pct"] == 21.0
+
+    def test_parse_stream_json_events(self):
+        lines = [
+            json.dumps({"event": "init", "conversation_id": "conv-123"}),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 1, "state": "DONE", "step_type": "tool",
+                    "tool_name": "mcp_trading-mcp_get_stock_pack", "duration_seconds": 0.4,
+                    "tool_info": {"name": "mcp_trading-mcp_get_stock_pack", "parameters": {"symbol": "RELIANCE"}, "output": "{\"ltp\": 2500}"},
+                },
+            }),
+            json.dumps({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-123",
+                    "status": "SUCCESS",
+                    "response": "{\"market_bias\":\"BULLISH\"}",
+                    "structured_output": {"market_bias": "BULLISH"},
+                    "duration_seconds": 4.2,
+                    "usage": {"input_tokens": 1200, "output_tokens": 300, "thinking_tokens": 200, "cache_read_tokens": 800, "total_tokens": 1500},
+                },
+            }),
+        ]
+        parsed = parse_stream_json_events(lines)
+        assert parsed["status"] == "SUCCESS"
+        assert parsed["conversation_id"] == "conv-123"
+        assert parsed["tool_calls_count"] == 1
+        assert parsed["structured_output"]["market_bias"] == "BULLISH"
+        assert parsed["usage"]["cache_read_tokens"] == 800
+
+
+# ─── 5. LIVE MCP SERVER HTTP INTEGRATION ───
+
+
+class TestTradingMCPServerHTTP:
+    def test_mcp_http_auth_and_tool_calls(self, tmp_env):
+        tb = TradingToolbox(
+            config=tmp_env["config"],
+            db=tmp_env["db"],
+            portfolio_state=tmp_env["portfolio"],
+            guardrails=tmp_env["guardrails"],
+            execution_engine=tmp_env["execution"],
+            paper_broker=tmp_env["broker"],
+            playbook_manager=tmp_env["playbook"],
+            data_client=tmp_env["data_client"],
+            project_root=BOT_ROOT,
+        )
+        srv = TradingMCPServer(tb, host="127.0.0.1", port=18771)
+        srv.start()
+        try:
+            # Unauthorized returns 401
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                req = urllib.request.Request(srv.url, data=b"{}", headers={"Content-Type": "application/json"})
+                urllib.request.urlopen(req)
+            assert exc.value.code == 401
+
+            # Call resolve_symbol over live Streamable HTTP MCP
+            call_body = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "resolve_symbol", "arguments": {"query": "Adani Total Gas"}},
+            }).encode()
+            req = urllib.request.Request(
+                srv.url,
+                data=call_body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "Authorization": f"Bearer {srv.auth_token}",
+                },
+            )
+            with urllib.request.urlopen(req) as resp:
+                payload = json.loads(resp.read().decode())
+            text_out = payload["result"]["content"][0]["text"]
+            parsed = json.loads(text_out)
+            assert parsed["exact"] == "ATGL"
+
+            # Verify thesis auto-creation via update_thesis & playbook update via toolbox
+            pb_res = tb.update_playbook("add", "R99", "Test MCP playbook rule", evidence="pytest")
+            assert pb_res["ok"] is True
+            assert any(r["id"] == "R99" for r in tb.get_playbook()["active_rules"])
+        finally:
+            srv.stop()

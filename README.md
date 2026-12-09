@@ -1,43 +1,14 @@
 # AI Trading Bot
 
-An autonomous equity-trading experiment on Indian markets (NSE/BSE), with **Claude
-Opus 4.7** making every trading decision and a Next.js dashboard exposing every
-trade, prompt, and decision the bot made.
+An autonomous equity-trading experiment on Indian markets (NSE/BSE), running **v2 on Antigravity CLI (`agy`) + Gemini 4 Neon + in-process MCP**, with a Next.js dashboard streaming trades, structured position theses, bounded playbook rules, Gemini quota telemetry, and full agent tool trajectories.
 
-> **Live archive dashboard:** **https://ai-trading-bot-archive.vercel.app**
+> **Experiment 1 Archive (Claude Opus 4.7, Apr 22 → May 11, 2026):** **https://ai-trading-bot-archive.vercel.app**
 >
-> The experiment ran 2026-04-22 → 2026-05-11 (14 trading sessions) and is now
-> concluded. The dashboard is frozen on the final state and serves the full
-> archive — `/` is a project showcase, `/dashboard` has every trade and
-> snapshot, `/logs` lets you browse every Sonnet, Opus, and Haiku call (system
-> prompt, user prompt, response, metadata).
+> Experiment 1 (14 sessions, −2.28% cumulative, $170.85 API spend) is preserved on `master` / `experiment-archive`. Branch `feat/agentic-agy-v2` implements the v2 agentic redesign below.
 
 ---
 
-## The Experiment
-
-The question we're trying to answer: **how well does Claude Opus 4.7 perform as
-an autonomous discretionary trader if we give it good market data, deep stock
-research, and a structured decision loop — and stay out of its way?**
-
-**Setup**
-
-| | |
-|---|---|
-| **Capital** | ₹10,00,000 (paper) |
-| **Universe** | NSE/BSE — large + mid caps + select ETFs (~510 instruments) |
-| **Started** | 2026-04-22 |
-| **Mode** | Paper trading via realistic OHLC fill simulation against live Dhan market data |
-| **Decision cadence** | Every 30 min during market hours (12 cycles/day) |
-| **Models** | Sonnet 4.6 (market pulse) → Opus 4.7 (deep research + trading decisions) → Haiku 4.5 (news summarization) |
-| **Risk gates** | 15+ deterministic guardrails between Claude's decision and order placement |
-
-The bot is mode-blind: Claude never knows it's paper trading. The data format,
-prompts, and execution interfaces would be identical in a live-trading run.
-
----
-
-## Architecture
+## v2 Architecture (Agentic on Antigravity CLI + Gemini 4 Neon)
 
 ```
                          ┌──────────────────────────┐
@@ -45,154 +16,62 @@ prompts, and execution interfaces would be identical in a live-trading run.
                          │  market data + LTPs      │
                          └────────────┬─────────────┘
                                       │
-   ┌──────────────────────────────────▼──────────────────────────────┐
-   │  ai-trading-bot/  (Python 3.11, APScheduler)                    │
-   │                                                                 │
-   │   06:30  Token refresh   ──► Dhan TOTP login                    │
-   │   07:30  Premarket research agent (Opus subprocess)             │
-   │   09:00→14:30  ┌───────────────────────────────────────────┐    │
-   │   every 30min  │ Market Pulse (Sonnet) → 15-stock watchlist │   │
-   │                │ 5 parallel research agents (Opus subproc.) │   │
-   │                │ Trading Decision (Opus) → BUY/SELL/MODIFY  │   │
-   │                │ Guardrails (15+ rules) → execute or block  │   │
-   │                │ Paper Broker → DB mutation + reconciler    │   │
-   │                └───────────────────────────────────────────┘    │
-   │   09:00→15:30  Risk monitor agent (Opus subproc., every 30 min) │
-   │   15:40        EOD review                                       │
-   │   16:00        Strategy review agent (rewrites risk overrides)  │
-   │                                                                 │
-   │   SQLite WAL DB (trades, snapshots, llm_calls, paper_*)         │
-   └──────────────────────────────────┬──────────────────────────────┘
+   ┌──────────────────────────────────▼──────────────────────────────────┐
+   │  ai-trading-bot/main.py  (Python 3.11 + APScheduler)                │
+   │                                                                     │
+   │  Deterministic Engine (every 5m, 0 quota):                          │
+   │    • DataWarehouse + Dhan TOTP auth                                 │
+   │    • PaperBroker (realistic LTP fills, CNC+MIS auto SL/target)      │
+   │    • Hardened GuardrailEngine (LTP sanity, R:R, 0.5% risk budget,   │
+   │      binary-event gate, duplicate/average-down/trail-gap blocks)    │
+   │    • EventDetector (SL/target/fill/±2.5% held/±1% Nifty wakeups)    │
+   │    • QuotaGuard (`agy usage --json` + SMTP Email & Telegram alerts) │
+   │                                                                     │
+   │  In-Process Streamable HTTP MCP Server (127.0.0.1:8765/mcp)         │
+   │    • 21 typed, mode-blind tools + per-boot Bearer token             │
+   │    • Shared warm DataWarehouse & unbypassable GuardrailEngine       │
+   │                                                                     │
+   │  Antigravity CLI (`agy`) Agent Roster — 100% Gemini 4 Neon:         │
+   │    • 07:45  premarket-analyst   (neon-high) -> macro + events DB    │
+   │    • 09:20–14:35 (45m + events) portfolio-manager (neon-high,       │
+   │             persistent daily stream-json session w/ warm KV cache)  │
+   │    • On-demand stock-researcher (neon-high, 3h SQLite cache)        │
+   │    • Threshold risk-critic      (neon-high, fires only on triggers) │
+   │    • 16:00 / Sat strategy-reviewer (neon-high / neon-xhigh)         │
+   │             -> counterfactuals + bounded playbook (max 12 rules)    │
+   │                                                                     │
+   │  SQLite WAL DB + Per-Run Tool Trajectories (`logs/<date>/trajectories/`)
+   └──────────────────────────────────┬──────────────────────────────────┘
                                       │  reads (read-only)
-                       ┌─────────────────────────────────┐
+                       ┌──────────────▼──────────────────┐
                        │  dashboard/  (Next.js 16)       │
-                       │  ai-trading-bot-archive         │
-                       │     .vercel.app                 │
-                       │  Frozen post-experiment archive │
+                       │  Positions + Theses, Quota,     │
+                       │  Playbook, Tool Trajectories    │
                        └─────────────────────────────────┘
 ```
 
-Two top-level packages, one git repo:
+---
 
-| Path | What it is |
-|---|---|
-| [`ai-trading-bot/`](ai-trading-bot/) | The Python trading bot. APScheduler-driven main loop, Anthropic SDK + Claude Code subprocesses, SQLite. See [its README](ai-trading-bot/README.md). |
-| [`dashboard/`](dashboard/) | A Next.js 16 dashboard that reads the bot's SQLite DB read-only and renders the experiment in real time. |
-| [`ai_trading_bot_spec_v3_with_logging.md`](ai_trading_bot_spec_v3_with_logging.md) | The original 200KB spec the project was built against. |
+## Key v2 Improvements Over Experiment 1
+
+1. **Truly agentic pull-based trading via MCP**: Instead of stuffing 40 KB of static text into blind one-shot API calls, agents pull live quotes, screen the 510-stock universe, inspect structured theses, check a 3h research cache, search the web, dry-run orders via `simulate_order`, and execute via guardrail-gated MCP tools.
+2. **Stateful intraday continuity**: The Portfolio Manager runs in a persistent daily `agy --input-format stream-json --output-format stream-json` session for intraday memory and high KV-cache hit rates.
+3. **Critical mechanical bug fixes from Experiment 1**:
+   - Marketable LIMIT orders now fill at inside LTP (fixes the MCX ₹8,400 fill on a ₹3,193 stock).
+   - CNC stop-losses and targets now auto-execute in `PaperBroker` every 5 minutes (not only MIS).
+   - `GuardrailEngine` now enforces LTP ±5% sanity, `SL != entry` / direction / range, min 1.5:1 R:R, 0.5% per-position risk budget, duplicate working orders, same-session average-down bans, same-day binary-event calendar blocks, 1% MODIFY trail-gap floor, and both nested + flat `risk_config.yaml` overrides with expiry.
+   - Real `days_held` tracking, `paper_reserved_cash` for OPEN LIMITs, `cancel_order`, and 15:25 IST daily order expiry.
+4. **Bounded autonomous strategy evolution**: `strategy-reviewer` uses counterfactual post-exit/post-decline analytics to evolve `config/playbook.yaml` (hard cap: 12 concise rules with `review_by` auto-expiry) instead of unbounded appending to `system_prompt.py`.
+5. **Subscription quota visibility & alerts**: `QuotaGuard` monitors `agy usage --json`, logs snapshots to the dashboard, and sends deduplicated **SMTP Email + Telegram alerts** at `<25%` and `<10%` remaining (without silently downgrading models).
 
 ---
 
-## How It Ran
+## Deployment on Remote Ubuntu EC2
 
-During the live phase, both components ran as systemd services on a single
-Ubuntu 22.04 EC2 instance (ap-south-1):
-
-| Service | Process | Restart policy |
-|---|---|---|
-| `trading-bot.service` | `python main.py` (APScheduler stays in foreground) | `Restart=always` |
-| `trading-dashboard.service` | `npm start` (`next start` on port 3000) | `Restart=always` |
-
-The bot didn't poll — every action was APScheduler-cron-triggered, so the
-process was mostly idle between events.
-
-**Post-experiment**, the EC2 is terminated. The dashboard now serves from
-Vercel (https://ai-trading-bot-archive.vercel.app) against a frozen snapshot
-of the SQLite DB and the per-call AI logs, both committed to the
-`experiment-archive` and `vercel-deploy` branches of this repo.
-
-### Tech stack
-
-- **Bot**: Python 3.11, [Anthropic SDK](https://github.com/anthropics/anthropic-sdk-python), Claude Code subprocess agents, APScheduler, SQLite + WAL, Dhan HQ SDK (`dhanhq`), pandas-ta-classic, pyotp
-- **Dashboard**: Next.js 16.2.3, React 19, TypeScript, better-sqlite3 (read-only), no client framework / no UI library — just inline styled JSX
-- **Infra**: AWS EC2 (ap-south-1), systemd, conda env `trading-bot`
-
----
-
-## Daily Schedule (IST)
-
-| Time | Event | Notes |
-|---|---|---|
-| 06:30 | Dhan token refresh | TOTP via pyotp; updates SDK header on success |
-| 07:30 | Premarket research | Macro brief + overnight news, weekday only |
-| 09:00 → 14:30 | Market pulse cycles | Every 30 min; Sonnet → Opus pipeline |
-| 09:00 → 15:30 | Risk monitor | Every 30 min; tightens config overrides if concentration grows |
-| 09:00 → 15:30 | OHLC reconciler + SL health | Every 5 min |
-| 15:00 → 15:12 | MIS auto-exit (4 stages) | Closes any intraday positions |
-| 15:40 | EOD review | Daily summary written to DB |
-| 16:00 | Strategy review (Opus) | Reads the day, edits `risk_config.yaml` for tomorrow |
-
----
-
-## Risk Management
-
-Every Claude decision is filtered through a deterministic guardrail layer
-**before** it reaches the broker:
-
-- **Position sizing** — max 15% of portfolio per stock (auto-tightening based on concentration)
-- **Sector exposure** — max 35% per sector
-- **Cluster discipline** — soft 20% cap on correlated themes (e.g. rate-sensitive financials)
-- **Cash buffer** — at least 20% cash retained at all times
-- **Daily loss limit** — 3% drawdown halts new entries
-- **SL range** — every BUY must come with an SL between 0.5% and 5% of entry
-- **Min R:R** — 1.5:1 reward-to-risk on every entry
-- **ASM/GSM filter** — restricted scrips are auto-blocked
-- **Order hygiene** — duplicate working orders on the same symbol are blocked
-- **Circuit breaker** — Opus API failures for >15 min trigger SAFE MODE (no new trades until recovery)
-
-All thresholds are read from `config/config.yaml` and can be tightened (never
-loosened) at runtime by the daily strategy review agent via
-`src/agents/risk_config.yaml`.
-
----
-
-## Observability
-
-The dashboard is the primary lens, but the underlying data is in the SQLite DB
-and on disk:
-
-| Where | What |
-|---|---|
-| Dashboard `/` | Today's trades, active positions, agent activity, AI cost, daily performance |
-| Dashboard `/logs` | Full LLM prompt + response logs by date |
-| `ai-trading-bot/logs/app.log` | Application log (rotating) |
-| `ai-trading-bot/logs/<date>/ai/` | Per-call LLM prompts, responses, metadata |
-| `ai-trading-bot/data/trading_bot.db` | SQLite source of truth — 13 tables |
-| `ai-trading-bot/src/agents/outputs/<date>/` | Agent JSON outputs (premarket, watchlist, risk, strategy) |
-
----
-
-## Status — concluded
-
-The experiment ran **2026-04-22 → 2026-05-11** (14 trading sessions) and is
-now concluded. All paper positions were closed at last-known LTPs as part of
-the wind-down.
-
-**Final numbers**
-
-| | |
-|---|---|
-| **Sessions traded** | 14 |
-| **Trades** | 160 |
-| **Closed positions** | 30 |
-| **Win rate** | 36.4% (11W / 19L) |
-| **Realized P&L** | −₹26,666 |
-| **Final portfolio value** | ₹9,73,335 (started ₹10,00,000) |
-| **Cumulative** | **−₹22,846 / −2.28%** |
-| **AI spend (lifetime)** | $170.85 |
-| **LLM calls** | 784 (Opus + Sonnet + Haiku) |
-| **Agent runs** | 955 |
-| **Guardrail events** | 2,519 |
-
-See **https://ai-trading-bot-archive.vercel.app** for the full archive:
-project showcase on `/`, frozen dashboard on `/dashboard`, and the complete
-per-call AI log browser on `/logs`.
+See [`ai-trading-bot/docs/DEPLOY_AGY_V2.md`](ai-trading-bot/docs/DEPLOY_AGY_V2.md) for full step-by-step instructions (Remote SSH `agy` OAuth login, `.env` SMTP/Dhan/Telegram config, fresh Experiment 2 DB init, and systemd services).
 
 ---
 
 ## Disclaimer
 
-This is a research experiment. The bot trades **paper money only** — no real
-positions are taken on Zerodha or any other broker. None of what Claude or the
-strategy review agent decides is financial advice. The bot makes mistakes, the
-prompts evolve daily, and the risk gates are imperfect. Watch the experiment;
-don't copy the trades.
+This is a research experiment. The bot trades **paper money only** — no real positions are taken on any broker. Nothing produced by the agents is financial advice.

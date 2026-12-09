@@ -38,16 +38,22 @@ class SLHealthCheck:
         self._trail_start_pct = trailing.get("trail_start_pct", 0.04)    # 4%
         self._trail_gap_pct = trailing.get("trail_gap_pct", 0.02)        # 2%
 
-    def check(self):
-        """Run the health check. Called every 5 minutes."""
-        self.paper_broker.check_holding_sl_orders()
-        self.paper_broker.check_position_sl_targets()
+    def check(self) -> list[dict]:
+        """Run the health check. Called every 5 minutes. Returns triggered SL/target events."""
+        events: list[dict] = []
+        holding_events = self.paper_broker.check_holding_sl_orders()
+        if isinstance(holding_events, list):
+            events.extend(holding_events)
+        pos_events = self.paper_broker.check_position_sl_targets()
+        if isinstance(pos_events, list):
+            events.extend(pos_events)
         if self._enabled:
             try:
                 self._trail_mis_positions()
                 self._trail_cnc_holdings()
             except Exception as e:
                 logger.error(f"Trailing SL failed: {e}", exc_info=True)
+        return events
 
     def _trail_mis_positions(self):
         """Tighten SL on winning MIS positions."""
@@ -78,17 +84,17 @@ class SLHealthCheck:
 
     def _trail_cnc_holdings(self):
         """
-        Tighten SL on winning CNC holdings. SL is stored on the most recent
-        BUY trade record (holdings table has no SL column).
+        Tighten SL on winning CNC holdings. Reads SL directly from paper_holdings
+        (falling back to the latest BUY trade record for legacy rows).
         """
         rows = self.db.fetchall(
-            "SELECT symbol, exchange, quantity, avg_price "
-            "FROM paper_holdings WHERE quantity > 0"
+            "SELECT * FROM paper_holdings WHERE quantity > 0"
         )
         for row in rows:
-            symbol = row["symbol"]
-            exchange = row.get("exchange", "NSE") if hasattr(row, "get") else row["exchange"]
-            entry = row["avg_price"]
+            row_d = dict(row)
+            symbol = row_d["symbol"]
+            exchange = row_d.get("exchange", "NSE")
+            entry = row_d["avg_price"]
             if entry <= 0:
                 continue
 
@@ -96,15 +102,16 @@ class SLHealthCheck:
             if ltp <= 0:
                 continue
 
-            trade = self.db.fetchone(
-                "SELECT id, stop_loss FROM trades WHERE symbol = ? AND exchange = ? "
-                "AND transaction_type = 'BUY' AND status = 'COMPLETE' AND mode = 'PAPER' "
-                "ORDER BY timestamp DESC LIMIT 1",
-                (symbol, exchange),
-            )
-            if not trade:
-                continue
-            current_sl = trade["stop_loss"] or 0
+            current_sl = row_d.get("stop_loss") or 0
+            if not current_sl:
+                trade = self.db.fetchone(
+                    "SELECT id, stop_loss FROM trades WHERE symbol = ? AND exchange = ? "
+                    "AND transaction_type = 'BUY' AND status = 'COMPLETE' AND mode = 'PAPER' "
+                    "ORDER BY timestamp DESC LIMIT 1",
+                    (symbol, exchange),
+                )
+                if trade:
+                    current_sl = trade["stop_loss"] or 0
 
             new_sl = self._compute_trailing_sl("BUY", entry, ltp, current_sl)
             if new_sl is not None and new_sl != current_sl:

@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "properties": {
+    "date": { "type": "string" },
+    "review_type": { "type": "string", "enum": ["daily", "weekly"] },
+    "summary": { "type": "string" },
+    "patterns_found": { "type": "array", "items": { "type": "string" } },
+    "counterfactual_insights": { "type": "array", "items": { "type": "string" } },
+    "playbook_changes": { "type": "array", "items": { "type": "string" } },
+    "risk_override_changes": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": ["date", "review_type", "summary", "patterns_found"]
+}

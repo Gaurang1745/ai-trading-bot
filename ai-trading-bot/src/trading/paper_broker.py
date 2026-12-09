@@ -78,12 +78,19 @@ class PaperBroker:
 
         elif order_type == "LIMIT":
             if tx_type == "BUY" and ltp <= limit_price:
-                fill_price = limit_price
+                # Real exchanges fill a marketable BUY LIMIT at the inside ask (LTP),
+                # never at an inflated limit price (prevents stale-price fill blowouts).
+                fill_price = ltp
             elif tx_type == "SELL" and ltp >= limit_price:
-                fill_price = limit_price
+                fill_price = ltp
             else:
                 order_id = generate_paper_order_id()
                 self.save_order(order, order_id, "OPEN", None)
+                if tx_type == "BUY" and limit_price > 0 and quantity > 0:
+                    try:
+                        self.db.reserve_cash(order_id, round(limit_price * quantity, 2))
+                    except Exception as e:
+                        logger.warning(f"Failed to reserve cash for {order_id}: {e}")
                 return {
                     "order_id": order_id,
                     "status": "OPEN",
@@ -107,8 +114,9 @@ class PaperBroker:
 
             self.apply_fill(
                 symbol, exchange, tx_type, quantity, fill_price, product, brokerage,
-                stop_loss=order.get("stop_loss", 0),
-                target=order.get("target", 0),
+                stop_loss=order.get("stop_loss") or 0,
+                target=order.get("target") or 0,
+                max_hold_days=order.get("max_hold_days") or 15,
             )
             self.save_order(order, order_id, "COMPLETE", fill_price)
 
@@ -159,6 +167,7 @@ class PaperBroker:
         brokerage: float = 0,
         stop_loss: float = 0, target: float = 0,
         order_id: str = "",
+        max_hold_days: int = 15,
     ):
         """
         Apply a fill to the paper portfolio.
@@ -166,7 +175,10 @@ class PaperBroker:
         releases any reserved cash.
         """
         if product == "CNC":
-            self.update_holdings(symbol, exchange, tx_type, quantity, fill_price)
+            self.update_holdings(
+                symbol, exchange, tx_type, quantity, fill_price,
+                stop_loss=stop_loss, target=target, max_hold_days=max_hold_days,
+            )
         else:
             self.update_positions(
                 symbol, exchange, tx_type, quantity, fill_price,
@@ -188,11 +200,14 @@ class PaperBroker:
     def update_holdings(
         self, symbol: str, exchange: str, tx_type: str,
         quantity: int, fill_price: float,
+        stop_loss: float = 0, target: float = 0,
+        max_hold_days: int = 15,
     ):
         """CNC holding CRUD. BUY: average-up or insert. SELL: reduce or delete."""
         row = self.db.fetchone(
             "SELECT * FROM paper_holdings WHERE symbol = ?", (symbol,)
         )
+        today_str = datetime.now().strftime("%Y-%m-%d")
 
         if tx_type == "BUY":
             if row and row["quantity"] > 0:
@@ -200,15 +215,22 @@ class PaperBroker:
                 old_avg = row["avg_price"]
                 new_qty = old_qty + quantity
                 new_avg = ((old_avg * old_qty) + (fill_price * quantity)) / new_qty
+                new_sl = stop_loss if stop_loss else (row["stop_loss"] if "stop_loss" in row.keys() else 0)
+                new_tgt = target if target else (row["target"] if "target" in row.keys() else 0)
+                entry_date = (row["entry_date"] if "entry_date" in row.keys() and row["entry_date"] else today_str)
+                hold_days = max_hold_days or (row["max_hold_days"] if "max_hold_days" in row.keys() and row["max_hold_days"] else 15)
                 self.db.execute(
-                    "UPDATE paper_holdings SET quantity = ?, avg_price = ? WHERE symbol = ?",
-                    (new_qty, round(new_avg, 2), symbol),
+                    "UPDATE paper_holdings SET quantity = ?, avg_price = ?, "
+                    "stop_loss = ?, target = ?, entry_date = ?, max_hold_days = ? "
+                    "WHERE symbol = ?",
+                    (new_qty, round(new_avg, 2), new_sl or 0, new_tgt or 0, entry_date, hold_days, symbol),
                 )
             else:
                 self.db.execute(
                     "INSERT OR REPLACE INTO paper_holdings "
-                    "(symbol, exchange, quantity, avg_price) VALUES (?, ?, ?, ?)",
-                    (symbol, exchange, quantity, fill_price),
+                    "(symbol, exchange, quantity, avg_price, stop_loss, target, entry_date, max_hold_days) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (symbol, exchange, quantity, fill_price, stop_loss or 0, target or 0, today_str, max_hold_days or 15),
                 )
         elif tx_type == "SELL":
             if row:
@@ -221,6 +243,7 @@ class PaperBroker:
                     self.db.execute(
                         "DELETE FROM paper_holdings WHERE symbol = ?", (symbol,)
                     )
+                    self._close_active_thesis(symbol, f"CNC SELL @ {fill_price:.2f}")
                 else:
                     self.db.execute(
                         "UPDATE paper_holdings SET quantity = ? WHERE symbol = ?",
@@ -309,6 +332,7 @@ class PaperBroker:
             )
 
             self.record_trade_pnl(symbol, pnl)
+            self._close_active_thesis(symbol, f"{reason} @ {exit_price:.2f}")
 
             logger.info(
                 f"Paper {reason}: {symbol} closed @ INR {exit_price}, "
@@ -321,8 +345,92 @@ class PaperBroker:
                     f"(P&L: INR {pnl:+,.0f})"
                 )
 
+            return {
+                "event": "MIS_SL_HIT" if "SL" in reason else "MIS_TARGET_HIT" if "Target" in reason else "MIS_CLOSED",
+                "symbol": symbol,
+                "product": "MIS",
+                "exit_price": exit_price,
+                "pnl": round(pnl, 2),
+                "reason": reason,
+            }
+
         except Exception as e:
             logger.error(f"Paper close position error for {symbol}: {e}")
+            return None
+
+    def close_holding(
+        self, symbol: str, exit_price: float, reason: str = "", exchange: str = "NSE"
+    ) -> Optional[dict]:
+        """
+        Auto-close a CNC holding at exit_price (e.g., CNC SL triggered or Target hit).
+        Computes realized P&L, removes holding, credits cash, logs ONE complete SELL
+        trade row with P&L, closes active thesis, and returns an event dict.
+        """
+        try:
+            holding = self.db.fetchone(
+                "SELECT * FROM paper_holdings WHERE symbol = ? AND quantity > 0",
+                (symbol,),
+            )
+            if not holding:
+                return None
+
+            qty = holding["quantity"]
+            avg_price = holding["avg_price"]
+            exch = holding["exchange"] if "exchange" in holding.keys() else exchange
+            pnl = round((exit_price - avg_price) * qty, 2)
+
+            self.db.execute(
+                "DELETE FROM paper_holdings WHERE symbol = ?", (symbol,)
+            )
+            self.update_cash("SELL", exit_price * qty, brokerage=0)
+
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            order_id = generate_paper_order_id()
+            self.db.execute(
+                """INSERT INTO trades
+                   (timestamp, symbol, exchange, transaction_type, quantity, price,
+                    product, order_type, reasoning, order_id, status, fill_price,
+                    fill_timestamp, mode, pnl)
+                   VALUES (?, ?, ?, 'SELL', ?, ?, 'CNC', 'MARKET', ?, ?, 'COMPLETE', ?, ?, 'PAPER', ?)""",
+                (now_str, symbol, exch, qty, exit_price, reason, order_id, exit_price, now_str, pnl),
+            )
+            self._close_active_thesis(symbol, f"{reason} @ {exit_price:.2f}")
+
+            logger.info(
+                f"Paper CNC {reason}: {symbol} x{qty} closed @ INR {exit_price:.2f}, "
+                f"P&L: INR {pnl:+,.0f}"
+            )
+            if self.notifier:
+                self.notifier.send_message(
+                    f"CNC {reason}: {symbol} x{qty} @ INR {exit_price:.2f} "
+                    f"(P&L: INR {pnl:+,.0f})"
+                )
+
+            return {
+                "event": "CNC_SL_HIT" if "SL" in reason else "CNC_TARGET_HIT" if "Target" in reason else "CNC_CLOSED",
+                "symbol": symbol,
+                "product": "CNC",
+                "quantity": qty,
+                "exit_price": exit_price,
+                "pnl": pnl,
+                "reason": reason,
+            }
+        except Exception as e:
+            logger.error(f"Paper close holding error for {symbol}: {e}")
+            return None
+
+    def _close_active_thesis(self, symbol: str, close_reason: str = ""):
+        """Mark any active thesis for symbol as CLOSED."""
+        try:
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self.db.execute(
+                "UPDATE position_theses SET status = 'CLOSED', closed_at = ?, "
+                "updated_at = ?, close_reason = ? "
+                "WHERE symbol = ? AND status = 'ACTIVE'",
+                (now_str, now_str, close_reason[:300], symbol),
+            )
+        except Exception:
+            pass  # Table may not exist in minimal legacy tests
 
     def update_cash(self, tx_type: str, cost: float, brokerage: float = 0):
         """Update paper_cash balance. BUY: debit. SELL: credit."""
@@ -368,12 +476,61 @@ class PaperBroker:
         except Exception as e:
             logger.error(f"Failed to save paper order: {e}")
 
+    def cancel_order(self, order_id: str, reason: str = "") -> dict:
+        """Cancel an OPEN or TRIGGER PENDING paper order and release reserved cash."""
+        row = self.db.fetchone(
+            "SELECT * FROM paper_orders WHERE order_id = ?", (order_id,)
+        )
+        if not row:
+            return {"status": "NOT_FOUND", "message": f"Order {order_id} not found"}
+        if row["status"] not in ("OPEN", "TRIGGER PENDING"):
+            return {
+                "status": "INVALID_STATE",
+                "message": f"Order {order_id} is already {row['status']}",
+            }
+
+        self.db.execute(
+            "UPDATE paper_orders SET status = 'CANCELLED', tag = ? WHERE order_id = ?",
+            ((reason or "cancelled")[:120], order_id),
+        )
+        self.db.execute(
+            "UPDATE trades SET status = 'CANCELLED' WHERE order_id = ? AND status IN ('OPEN', 'TRIGGER PENDING')",
+            (order_id,),
+        )
+        self.db.release_cash_reservation(order_id)
+        logger.info(f"Cancelled paper order {order_id} ({row['symbol']}): {reason}")
+        return {
+            "status": "CANCELLED",
+            "order_id": order_id,
+            "symbol": row["symbol"],
+            "message": f"Cancelled {order_id} ({row['symbol']}): {reason or 'cancelled'}",
+        }
+
+    def expire_open_orders(self, reason: str = "EOD expiry") -> list[dict]:
+        """Cancel all remaining OPEN LIMIT orders (e.g., at 15:25 IST) and release cash."""
+        open_orders = self.db.fetchall(
+            "SELECT order_id, symbol FROM paper_orders WHERE status = 'OPEN'"
+        )
+        cancelled = []
+        for row in open_orders:
+            res = self.cancel_order(row["order_id"], reason=reason)
+            if res.get("status") == "CANCELLED":
+                cancelled.append(res)
+        if cancelled:
+            logger.info(f"Expired {len(cancelled)} open order(s): {reason}")
+        return cancelled
+
     def cancel_pending_mis_orders(self):
-        """Cancel all OPEN MIS paper orders."""
+        """Cancel all OPEN MIS paper orders and release their reserved cash."""
+        rows = self.db.fetchall(
+            "SELECT order_id FROM paper_orders WHERE status = 'OPEN' AND product = 'MIS'"
+        )
         self.db.execute(
             "UPDATE paper_orders SET status = 'CANCELLED' "
             "WHERE status = 'OPEN' AND product = 'MIS'"
         )
+        for row in rows:
+            self.db.release_cash_reservation(row["order_id"])
 
     # ─── OHLC-BASED RECONCILIATION ───
 
@@ -429,13 +586,14 @@ class PaperBroker:
                         f"SL triggered: {tx_type} {symbol} @ INR {trigger_price}"
                     )
 
-    def reconcile_limit_orders(self):
-        """Check OPEN LIMIT orders against OHLC candle range."""
+    def reconcile_limit_orders(self) -> list[dict]:
+        """Check OPEN LIMIT orders against OHLC candle range. Returns fill events."""
         limit_orders = self.db.fetchall(
             """SELECT * FROM paper_orders
                WHERE status = 'OPEN'
                AND order_type = 'LIMIT'"""
         )
+        events = []
 
         for order in limit_orders:
             order = dict(order)
@@ -451,39 +609,125 @@ class PaperBroker:
 
             tx_type = order["transaction_type"]
             filled = False
+            fill_price = limit_price
 
             if tx_type == "BUY" and candle["low"] <= limit_price:
                 filled = True
+                if candle.get("open", 0) > 0 and candle["open"] < limit_price:
+                    fill_price = round(candle["open"], 2)
             elif tx_type == "SELL" and candle["high"] >= limit_price:
                 filled = True
+                if candle.get("open", 0) > 0 and candle["open"] > limit_price:
+                    fill_price = round(candle["open"], 2)
 
             if filled:
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 self.db.execute(
                     "UPDATE paper_orders SET status = 'COMPLETE', "
                     "fill_price = ?, fill_timestamp = ? WHERE order_id = ?",
-                    (limit_price, now_str, order["order_id"]),
+                    (fill_price, now_str, order["order_id"]),
                 )
-                self._sync_trade_fill(order["order_id"], limit_price)
+                self._sync_trade_fill(order["order_id"], fill_price)
+
+                # Recover stop_loss/target/max_hold_days from original trades row if available
+                trade_meta = self.db.fetchone(
+                    "SELECT stop_loss, target, max_hold_days FROM trades WHERE order_id = ? LIMIT 1",
+                    (order["order_id"],),
+                )
+                sl_val = (trade_meta["stop_loss"] if trade_meta and trade_meta["stop_loss"] else order.get("trigger_price") or 0)
+                tgt_val = (trade_meta["target"] if trade_meta and trade_meta["target"] else 0)
+                hold_days = (trade_meta["max_hold_days"] if trade_meta and trade_meta["max_hold_days"] else 15)
 
                 self.apply_fill(
                     symbol, exchange, tx_type, order["quantity"],
-                    limit_price, order.get("product", "CNC"),
+                    fill_price, order.get("product", "CNC"),
                     brokerage=MIS_BROKERAGE if order.get("product") == "MIS" else 0,
+                    stop_loss=sl_val,
+                    target=tgt_val,
                     order_id=order["order_id"],
+                    max_hold_days=hold_days,
                 )
 
                 logger.info(
-                    f"Paper LIMIT filled: {tx_type} {symbol} @ INR {limit_price}"
+                    f"Paper LIMIT filled: {tx_type} {symbol} @ INR {fill_price}"
                 )
                 if self.notifier:
                     self.notifier.send_message(
                         f"LIMIT filled: {tx_type} {symbol} x{order['quantity']} "
-                        f"@ INR {limit_price}"
+                        f"@ INR {fill_price}"
                     )
+                events.append({
+                    "event": "LIMIT_FILLED",
+                    "symbol": symbol,
+                    "transaction_type": tx_type,
+                    "quantity": order["quantity"],
+                    "fill_price": fill_price,
+                    "order_id": order["order_id"],
+                })
+        return events
 
-    def check_holding_sl_orders(self):
-        """Check paper_orders SL entries for holdings against OHLC candles."""
+    def check_holding_sl_targets(self) -> list[dict]:
+        """
+        Check CNC holdings' stored stop_loss / target levels against OHLC candles.
+        Executes real paper exits when SL or target is hit (SL checked first).
+        """
+        holdings = self.db.fetchall(
+            "SELECT * FROM paper_holdings WHERE quantity > 0"
+        )
+        events = []
+        for h in holdings:
+            h = dict(h)
+            symbol = h["symbol"]
+            exchange = h.get("exchange", "NSE")
+            sl = h.get("stop_loss") or 0
+            target = h.get("target") or 0
+
+            # Fallback to latest BUY trade row if holding predates SL/target columns
+            if not sl and not target:
+                latest_trade = self.db.fetchone(
+                    "SELECT stop_loss, target FROM trades WHERE symbol = ? AND exchange = ? "
+                    "AND transaction_type = 'BUY' AND status = 'COMPLETE' AND mode = 'PAPER' "
+                    "ORDER BY timestamp DESC LIMIT 1",
+                    (symbol, exchange),
+                )
+                if latest_trade:
+                    sl = latest_trade["stop_loss"] or 0
+                    target = latest_trade["target"] or 0
+
+            if not sl and not target:
+                continue
+
+            candle = self.get_candle_or_ltp(symbol, exchange)
+            if candle is None:
+                continue
+
+            # Conservative priority: SL checked before Target
+            if sl > 0 and candle["low"] <= sl:
+                exec_price = (
+                    round(candle["open"], 2)
+                    if candle.get("open", 0) > 0 and candle["open"] < sl
+                    else sl
+                )
+                ev = self.close_holding(symbol, exec_price, "SL triggered", exchange=exchange)
+                if ev:
+                    events.append(ev)
+                continue
+
+            if target > 0 and candle["high"] >= target:
+                exec_price = (
+                    round(candle["open"], 2)
+                    if candle.get("open", 0) > 0 and candle["open"] > target
+                    else target
+                )
+                ev = self.close_holding(symbol, exec_price, "Target hit", exchange=exchange)
+                if ev:
+                    events.append(ev)
+
+        return events
+
+    def check_holding_sl_orders(self) -> list[dict]:
+        """Check explicit TRIGGER PENDING SL orders AND stored CNC holding SL/targets."""
+        events = self.check_holding_sl_targets()
         holdings = self.db.fetchall(
             "SELECT * FROM paper_holdings WHERE quantity > 0"
         )
@@ -523,20 +767,34 @@ class PaperBroker:
                          sl["order_id"]),
                     )
                     self._sync_trade_fill(sl["order_id"], trigger)
+                    self.apply_fill(
+                        symbol, exchange, tx_type, sl["quantity"],
+                        trigger, sl.get("product", "CNC"),
+                        order_id=sl["order_id"],
+                    )
                     logger.info(f"Paper SL triggered: {symbol} @ INR {trigger}")
                     if self.notifier:
                         self.notifier.send_message(
                             f"SL triggered for {symbol} @ INR {trigger}"
                         )
+                    events.append({
+                        "event": "CNC_SL_HIT",
+                        "symbol": symbol,
+                        "product": sl.get("product", "CNC"),
+                        "exit_price": trigger,
+                        "reason": "SL order triggered",
+                    })
+        return events
 
-    def check_position_sl_targets(self):
+    def check_position_sl_targets(self) -> list[dict]:
         """
         Check MIS positions' SL/target levels against OHLC candles.
-        SL has priority over target (conservative).
+        SL has priority over target (conservative). Returns list of triggered events.
         """
         positions = self.db.fetchall(
             "SELECT * FROM paper_positions WHERE quantity != 0"
         )
+        events = []
         for p in positions:
             p = dict(p)
             symbol = p["symbol"]
@@ -553,18 +811,37 @@ class PaperBroker:
             # Check SL first (priority over target)
             if sl:
                 if is_long and candle["low"] <= sl:
-                    self.close_position(symbol, sl, "SL triggered")
+                    exec_price = (
+                        round(candle["open"], 2)
+                        if candle.get("open", 0) > 0 and candle["open"] < sl
+                        else sl
+                    )
+                    ev = self.close_position(symbol, exec_price, "SL triggered")
+                    if ev:
+                        events.append(ev)
                     continue
                 elif not is_long and candle["high"] >= sl:
-                    self.close_position(symbol, sl, "SL triggered (short)")
+                    exec_price = (
+                        round(candle["open"], 2)
+                        if candle.get("open", 0) > 0 and candle["open"] > sl
+                        else sl
+                    )
+                    ev = self.close_position(symbol, exec_price, "SL triggered (short)")
+                    if ev:
+                        events.append(ev)
                     continue
 
             # Check target
             if target:
                 if is_long and candle["high"] >= target:
-                    self.close_position(symbol, target, "Target hit")
+                    ev = self.close_position(symbol, target, "Target hit")
+                    if ev:
+                        events.append(ev)
                 elif not is_long and candle["low"] <= target:
-                    self.close_position(symbol, target, "Target hit (short)")
+                    ev = self.close_position(symbol, target, "Target hit (short)")
+                    if ev:
+                        events.append(ev)
+        return events
 
     # ─── P&L RECORDING ───
 
@@ -636,7 +913,7 @@ class PaperBroker:
                 logger.info(result["message"])
             return result
 
-        # Fall back: update SL/target on the most recent BUY trade record for a CNC holding
+        # Fall back: update SL/target directly on paper_holdings AND latest BUY trade record
         holding = self.db.fetchone(
             "SELECT * FROM paper_holdings WHERE symbol = ? AND exchange = ? "
             "AND quantity > 0",
@@ -646,18 +923,22 @@ class PaperBroker:
             result["message"] = f"No open position or holding for {symbol}"
             return result
 
+        holding_dict = dict(holding)
+        result["old_sl"] = holding_dict.get("stop_loss") or 0
+        result["old_target"] = holding_dict.get("target") or 0
+
         latest_trade = self.db.fetchone(
             "SELECT id, stop_loss, target FROM trades WHERE symbol = ? AND exchange = ? "
             "AND transaction_type = 'BUY' AND status = 'COMPLETE' AND mode = 'PAPER' "
             "ORDER BY timestamp DESC LIMIT 1",
             (symbol, exchange),
         )
-        if not latest_trade:
-            result["message"] = f"No trade record for {symbol} to update"
-            return result
+        if latest_trade:
+            if not result["old_sl"]:
+                result["old_sl"] = latest_trade["stop_loss"]
+            if not result["old_target"]:
+                result["old_target"] = latest_trade["target"]
 
-        result["old_sl"] = latest_trade["stop_loss"]
-        result["old_target"] = latest_trade["target"]
         sets = []
         params = []
         if new_stop_loss is not None:
@@ -671,11 +952,20 @@ class PaperBroker:
         if not sets:
             return result
 
-        params.append(latest_trade["id"])
+        # Persist on paper_holdings (primary source of truth for CNC SL/target)
         self.db.execute(
-            f"UPDATE trades SET {', '.join(sets)} WHERE id = ?",
-            params,
+            f"UPDATE paper_holdings SET {', '.join(sets)} "
+            f"WHERE symbol = ? AND exchange = ? AND quantity > 0",
+            [*params, symbol, exchange],
         )
+
+        # Mirror to latest BUY trade row for backward compat with dashboard/queries
+        if latest_trade:
+            self.db.execute(
+                f"UPDATE trades SET {', '.join(sets)} WHERE id = ?",
+                [*params, latest_trade["id"]],
+            )
+
         result["status"] = "MODIFIED"
         result["message"] = (
             f"Updated CNC {symbol}: SL {result['old_sl']} -> {result['new_sl']}, "

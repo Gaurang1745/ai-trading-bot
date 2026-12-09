@@ -17,9 +17,27 @@ from src.database.models import LLMCallRecord
 
 logger = logging.getLogger(__name__)
 
-# Default pricing (USD per 1M tokens). Overridden by config if provided.
-# Source: https://claude.com/pricing
+# Default pricing (USD per 1M tokens). Subscription-backed Gemini 4 models via
+# Antigravity CLI have $0 incremental API cost (tracked via quota_snapshots).
 DEFAULT_LLM_PRICING = {
+    "gemini-4-neon": {
+        "input_per_1m": 0.0,
+        "output_per_1m": 0.0,
+        "cache_read_per_1m": 0.0,
+        "cache_create_per_1m": 0.0,
+    },
+    "gemini-4-carbon": {
+        "input_per_1m": 0.0,
+        "output_per_1m": 0.0,
+        "cache_read_per_1m": 0.0,
+        "cache_create_per_1m": 0.0,
+    },
+    "gemini-4-hydrogen": {
+        "input_per_1m": 0.0,
+        "output_per_1m": 0.0,
+        "cache_read_per_1m": 0.0,
+        "cache_create_per_1m": 0.0,
+    },
     "claude-opus-4-7": {
         "input_per_1m": 5.00,
         "output_per_1m": 25.00,

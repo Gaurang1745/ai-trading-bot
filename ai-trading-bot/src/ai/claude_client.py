@@ -9,7 +9,10 @@ import time
 from datetime import datetime
 from typing import Optional
 
-import anthropic
+try:
+    import anthropic
+except ImportError:
+    anthropic = None  # Optional legacy SDK; v2 runs via Antigravity CLI (`agy`)
 
 from src.ai.system_prompt import build_system_prompt
 from src.ai.llm_logger import LLMInteractionLogger
@@ -109,6 +112,8 @@ class ClaudeClient:
             import os
             api_key = os.environ.get("ANTHROPIC_API_KEY", "")
 
+        if anthropic is None:
+            raise ImportError("anthropic package not installed; v2 uses AgyAgentRunner (`agy` CLI)")
         self.client = anthropic.Anthropic(api_key=api_key)
 
         # Render system prompt once with current config; stable string => cache hits.

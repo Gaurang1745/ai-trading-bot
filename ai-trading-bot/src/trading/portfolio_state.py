@@ -5,9 +5,29 @@ Claude NEVER knows this is paper trading.
 """
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 logger = logging.getLogger(__name__)
+
+
+def _count_trading_days(entry_date_str: str | None) -> int:
+    """Count trading weekdays elapsed since entry_date_str (YYYY-MM-DD)."""
+    if not entry_date_str:
+        return 0
+    try:
+        start = datetime.strptime(str(entry_date_str)[:10], "%Y-%m-%d").date()
+    except Exception:
+        return 0
+    today = date.today()
+    if today <= start:
+        return 0
+    days = 0
+    cur = start + timedelta(days=1)
+    while cur <= today:
+        if cur.weekday() < 5:
+            days += 1
+        cur += timedelta(days=1)
+    return days
 
 
 class PortfolioStateManager:
@@ -20,6 +40,7 @@ class PortfolioStateManager:
         self.data_client = data_client
         self.db = db
         self._starting_capital = config.get("experiment", {}).get("starting_capital", 100000)
+        self._last_quotes: dict[str, dict] = {}
 
     # ─── CORE ACCESSORS ───
 
@@ -49,13 +70,17 @@ class PortfolioStateManager:
             )
             holdings = []
             for row, exchange in zip(rows, exchanges):
-                symbol = row["symbol"]
-                qty = row["quantity"]
-                avg = row["avg_price"]
+                row_d = dict(row)
+                symbol = row_d["symbol"]
+                qty = row_d["quantity"]
+                avg = row_d["avg_price"]
                 ltp = ltps.get(f"{exchange}:{symbol}", 0)
                 pnl = (ltp - avg) * qty if ltp else 0
                 pnl_pct = ((ltp - avg) / avg * 100) if avg > 0 and ltp else 0
-                sl, tgt = sl_target_by_symbol.get((symbol, exchange), (0, 0))
+                fallback_sl, fallback_tgt = sl_target_by_symbol.get((symbol, exchange), (0, 0))
+                sl = row_d.get("stop_loss") or fallback_sl or 0
+                tgt = row_d.get("target") or fallback_tgt or 0
+                entry_date = row_d.get("entry_date") or self._earliest_buy_date(symbol, exchange)
                 holdings.append({
                     "symbol": symbol,
                     "exchange": exchange,
@@ -64,9 +89,11 @@ class PortfolioStateManager:
                     "last_price": ltp,
                     "pnl": round(pnl, 2),
                     "pnl_pct": round(pnl_pct, 2),
-                    "days_held": 0,
-                    "stop_loss": sl or 0,
-                    "target": tgt or 0,
+                    "days_held": _count_trading_days(entry_date),
+                    "entry_date": entry_date,
+                    "max_hold_days": row_d.get("max_hold_days") or 15,
+                    "stop_loss": sl,
+                    "target": tgt,
                 })
             return holdings
         except Exception as e:
@@ -192,12 +219,50 @@ class PortfolioStateManager:
         return {
             "total_value": total,
             "cash": cash,
+            "reserved_cash": self.get_reserved_cash(),
             "daily_pnl": daily_pnl,
             "holdings": holdings,
             "mis_positions": positions,
             "trades_today": self.trades_today_count(),
             "starting_capital": self._starting_capital,
         }
+
+    def get_reserved_cash(self) -> float:
+        """Returns cash reserved for pending OPEN BUY orders."""
+        try:
+            return float(self.db.get_total_reserved_cash())
+        except Exception:
+            return 0.0
+
+    def get_same_session_buy(self, symbol: str) -> dict | None:
+        """Return today's earliest COMPLETE BUY trade for symbol, if any."""
+        try:
+            today = date.today().isoformat()
+            row = self.db.fetchone(
+                "SELECT symbol, fill_price, price, quantity, timestamp FROM trades "
+                "WHERE symbol = ? AND transaction_type = 'BUY' AND status = 'COMPLETE' "
+                "AND mode = 'PAPER' AND DATE(timestamp) = ? "
+                "ORDER BY timestamp ASC LIMIT 1",
+                (symbol, today),
+            )
+            return dict(row) if row else None
+        except Exception:
+            return None
+
+    def get_recent_exit(self, symbol: str, lookback_days: int = 7) -> dict | None:
+        """Return the most recent SELL/CLOSE trade for symbol within lookback_days."""
+        try:
+            cutoff = (date.today() - timedelta(days=lookback_days)).isoformat()
+            row = self.db.fetchone(
+                "SELECT symbol, transaction_type, fill_price, price, pnl, reasoning, timestamp "
+                "FROM trades WHERE symbol = ? AND transaction_type IN ('SELL', 'CLOSE') "
+                "AND status = 'COMPLETE' AND mode = 'PAPER' AND DATE(timestamp) >= ? "
+                "ORDER BY timestamp DESC LIMIT 1",
+                (symbol, cutoff),
+            )
+            return dict(row) if row else None
+        except Exception:
+            return None
 
     def get_existing_positions_for_prompt(self) -> list[dict]:
         """
@@ -338,6 +403,20 @@ class PortfolioStateManager:
             logger.error(f"Failed to read CNC SL/targets: {e}")
             return {}
 
+    def _earliest_buy_date(self, symbol: str, exchange: str) -> str | None:
+        """Fallback lookup for holding entry_date from trades table."""
+        try:
+            row = self.db.fetchone(
+                "SELECT DATE(timestamp) as d FROM trades "
+                "WHERE symbol = ? AND exchange = ? AND transaction_type = 'BUY' "
+                "AND status = 'COMPLETE' AND mode = 'PAPER' "
+                "ORDER BY timestamp DESC LIMIT 1",
+                (symbol, exchange),
+            )
+            return row["d"] if row else None
+        except Exception:
+            return None
+
     def _get_ltps_bulk(self, keys: list[str]) -> dict[str, float]:
         """Fetch LTPs for many instruments in a single Dhan call.
 
@@ -354,6 +433,8 @@ class PortfolioStateManager:
             return {}
         try:
             quote = self.data_client.get_ltp(keys)
+            if isinstance(quote, dict):
+                self._last_quotes.update(quote)
         except Exception as e:
             logger.error(f"Bulk LTP fetch failed for {len(keys)} keys: {e}")
             return {}

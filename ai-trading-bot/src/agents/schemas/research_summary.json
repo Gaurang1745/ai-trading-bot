@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "properties": {
+    "date": { "type": "string" },
+    "researched_symbols": { "type": "array", "items": { "type": "string" } },
+    "highlights": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "symbol": { "type": "string" },
+          "sentiment": { "type": "string", "enum": ["BULLISH", "BEARISH", "NEUTRAL"] },
+          "confidence_modifier": { "type": "number" },
+          "summary": { "type": "string" }
+        },
+        "required": ["symbol", "sentiment", "summary"]
+      }
+    }
+  },
+  "required": ["date", "researched_symbols"]
+}

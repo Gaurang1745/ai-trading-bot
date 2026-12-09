@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { queryAll, queryOne } from "@/lib/db";
-import type { ActivePosition } from "@/lib/types";
+import type { ActivePosition, PositionThesis, UpcomingEvent } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -85,6 +85,31 @@ export async function GET() {
       }
     }
 
+    // Attach active theses and upcoming events (gracefully skips on pre-v2 DBs)
+    const thesisBySymbol = new Map<string, PositionThesis>();
+    const eventsBySymbol = new Map<string, UpcomingEvent[]>();
+    try {
+      const theses = queryAll<PositionThesis>(
+        `SELECT * FROM position_theses WHERE status = 'ACTIVE' ORDER BY updated_at DESC`
+      );
+      for (const t of theses) {
+        if (!thesisBySymbol.has(t.symbol)) thesisBySymbol.set(t.symbol, t);
+      }
+      const todayIso = new Date().toISOString().split("T")[0];
+      const events = queryAll<UpcomingEvent>(
+        `SELECT symbol, event_type, event_date, details, source
+         FROM upcoming_events WHERE event_date >= ? ORDER BY event_date ASC`,
+        [todayIso]
+      );
+      for (const ev of events) {
+        const list = eventsBySymbol.get(ev.symbol) ?? [];
+        list.push(ev);
+        eventsBySymbol.set(ev.symbol, list);
+      }
+    } catch {
+      // Tables not present on legacy DB
+    }
+
     const rows: ActivePosition[] = [
       ...holdings
         .filter((h) => h.quantity > 0)
@@ -101,8 +126,10 @@ export async function GET() {
             pnl: h.pnl,
             pnl_pct: h.pnl_pct,
             days_held: h.days_held,
-            stop_loss: live?.stop_loss ?? h.stop_loss ?? 0,
-            target: live?.target ?? h.target ?? 0,
+            stop_loss: h.stop_loss || live?.stop_loss || 0,
+            target: h.target || live?.target || 0,
+            thesis: thesisBySymbol.get(h.symbol) ?? null,
+            upcoming_events: eventsBySymbol.get(h.symbol) ?? [],
           };
         }),
       ...mis
@@ -120,6 +147,8 @@ export async function GET() {
           days_held: p.days_held ?? 0,
           stop_loss: p.stop_loss ?? 0,
           target: p.target ?? 0,
+          thesis: thesisBySymbol.get(p.symbol) ?? null,
+          upcoming_events: eventsBySymbol.get(p.symbol) ?? [],
         })),
     ];
 
