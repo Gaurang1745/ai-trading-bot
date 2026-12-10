@@ -1121,6 +1121,7 @@ class AgyPersistentSession:
         self._claude_session_id: str = ""
         self._claude_session_date: Optional[str] = None
         self._claude_turns_used: int = 0
+        self._token_mtime_at_start: Optional[float] = None
 
     def _ask_claude(self, prompt: str, trigger_reason: str, call_type: str) -> AgyAgentRun:
         """Execute a persistent PM turn on Claude Code CLI using `--resume <session_id>`."""
@@ -1171,14 +1172,18 @@ class AgyPersistentSession:
 
     def _ensure_started(self) -> None:
         today = datetime.now().strftime("%Y-%m-%d")
+        token_mtime = self._auth_token_mtime()
         needs_restart = (
             self._proc is None
             or self._proc.poll() is not None
             or self._session_date != today
             or self._turns_used >= self.max_turns
+            or token_mtime != self._token_mtime_at_start
         )
         if not needs_restart:
             return
+        if self._proc is not None and token_mtime != self._token_mtime_at_start:
+            logger.info("Antigravity login changed since session start; restarting warm agy session on new account")
 
         self.close()
         settings_file = self.runner._get_role_settings_file(self.agent_name)
@@ -1205,7 +1210,17 @@ class AgyPersistentSession:
         self._session_date = today
         self._turns_used = 0
         self._conversation_id = ""
+        self._token_mtime_at_start = token_mtime
         self._prev_usage = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0}
+
+    @staticmethod
+    def _auth_token_mtime() -> Optional[float]:
+        """mtime of the agy OAuth token file; changes when the user re-logs into another account."""
+        path = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "antigravity-oauth-token")
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return None
 
     def ask(self, prompt: str, trigger_reason: str = "scheduled", call_type: str = "TRADING_DECISION") -> AgyAgentRun:
         """Send one prompt turn to the warm session (with automatic failover to Claude Code)."""

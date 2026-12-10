@@ -277,10 +277,15 @@ class QuotaGuard:
                 f"(resets: {status.reset_time_weekly or 'N/A'})\n\n"
                 f"Models have NOT been downgraded. "
                 + (
-                    "LLM cycles are paused until quota resets or account is switched; "
-                    "deterministic SL/target and MIS exit jobs remain active."
+                    "Runs now go to the Claude Code fallback (Anthropic Max) until Gemini quota resets. "
+                    "Deterministic SL/target and MIS exit jobs remain active.\n\n"
+                    "Switching accounts: you can switch the Antigravity login at ANY time (no need to wait "
+                    "for market close). The next agent run picks up the new account automatically "
+                    "(the Portfolio Manager's warm session restarts on its next turn)."
                     if lvl == "EXHAUSTED"
-                    else "Switch your Antigravity login after market close if you want uninterrupted headroom tomorrow."
+                    else "No action needed: the bot keeps using Gemini until it is fully exhausted, then "
+                    "automatically fails over to Claude Code. If you switch the Antigravity login, the next "
+                    "agent run uses the new account automatically."
                 )
             )
             self._dispatch(subject, body)
