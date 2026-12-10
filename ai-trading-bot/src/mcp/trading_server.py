@@ -1486,9 +1486,11 @@ class TradingMCPServer:
 
     def write_mcp_config(self, workspace_dir: str) -> str:
         """
-        Write `<workspace_dir>/.agents/mcp_config.json` with the localhost URL,
-        per-boot Bearer header, and eager/lazy tool declarations for `agy`.
+        Write MCP discovery configs for BOTH Antigravity CLI (`.agents/mcp_config.json`)
+        and Claude Code CLI (`.claude/mcp_config.json`) with the localhost URL and
+        per-boot Bearer header.
         """
+        # 1. Antigravity CLI (.agents/mcp_config.json)
         agents_dir = os.path.join(workspace_dir, ".agents")
         os.makedirs(agents_dir, exist_ok=True)
         cfg_path = os.path.join(agents_dir, "mcp_config.json")
@@ -1503,13 +1505,31 @@ class TradingMCPServer:
             entry["headers"] = {"Authorization": f"Bearer {self.auth_token}"}
 
         payload = {"mcpServers": {"trading-mcp": entry}}
-        tmp = f"{cfg_path}.tmp"
+        self._atomic_write_json(cfg_path, payload)
+        logger.info(f"Wrote Antigravity MCP config to {cfg_path}")
+
+        # 2. Claude Code CLI (.claude/mcp_config.json)
+        claude_dir = os.path.join(workspace_dir, ".claude")
+        os.makedirs(claude_dir, exist_ok=True)
+        claude_cfg_path = os.path.join(claude_dir, "mcp_config.json")
+        claude_entry: dict[str, Any] = {
+            "type": "http",
+            "url": self.url,
+        }
+        if self.auth_token:
+            claude_entry["headers"] = {"Authorization": f"Bearer {self.auth_token}"}
+        self._atomic_write_json(claude_cfg_path, {"mcpServers": {"trading-mcp": claude_entry}})
+        logger.info(f"Wrote Claude Code MCP config to {claude_cfg_path}")
+
+        return cfg_path
+
+    @staticmethod
+    def _atomic_write_json(path: str, payload: dict) -> None:
+        tmp = f"{path}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
         try:
             os.chmod(tmp, 0o600)
         except Exception:
             pass
-        os.replace(tmp, cfg_path)
-        logger.info(f"Wrote MCP config to {cfg_path}")
-        return cfg_path
+        os.replace(tmp, path)

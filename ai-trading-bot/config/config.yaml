@@ -1,7 +1,7 @@
 # AI Trading Bot v2 Configuration (Antigravity CLI + Gemini 4 Neon + MCP)
 
 experiment:
-  start_date: "2026-12-09"
+  start_date: "2026-12-11"
   duration_days: 180
   starting_capital: 1000000  # ₹10 lakh
 
@@ -48,13 +48,14 @@ resilience:
   daily_backup_enabled: true
   backup_destination: "backups/"
 
-# Antigravity CLI (agy) — 100% Gemini 4 Neon via subscription + quota email/Telegram alerts
+# Antigravity CLI (agy) — Primary: 100% Gemini 4 Neon via subscription + quota email/Telegram alerts
 agy:
   binary: "agy"
   default_model: "gemini-4-neon-high"
   quota_group: "Gemini Models"
   quota_warning_pct: 25.0           # Email + Telegram warning when 5h or weekly < 25%
   quota_critical_pct: 10.0          # Email + Telegram critical alert when < 10%
+  quota_failover_pct: 2.0           # Auto-failover to Claude Code when 5h or weekly <= 2%
   pm_persistent_session: true       # Keep warm daily stream-json session for KV-cache reuse
   pm_max_turns_per_session: 12
   pm_turn_timeout_seconds: 420
@@ -65,6 +66,21 @@ agy:
     risk_critic: "gemini-4-neon-high"
     strategy_daily: "gemini-4-neon-high"
     strategy_weekly: "gemini-4-neon-xhigh"
+
+# Automatic multi-provider fallback: Claude Code CLI (Anthropic Max subscription, zero API calls)
+# Activated automatically when Antigravity Gemini quota <= quota_failover_pct or agy fails;
+# automatically returns to Gemini 4 Neon once Antigravity quota recovers.
+claude_fallback:
+  enabled: true
+  binary: "claude"
+  default_model: "sonnet"
+  effort: "high"
+  models:
+    portfolio-manager: "opus"
+    premarket-analyst: "sonnet"
+    stock-researcher: "sonnet"
+    risk-critic: "sonnet"
+    strategy-reviewer: "opus"
 
 # In-process localhost Streamable HTTP MCP server
 mcp:

@@ -198,6 +198,7 @@ class Orchestrator:
             email_notifier=self.email_notifier,
             project_root=self._project_root,
             session_id=self.session_id,
+            quota_guard=self.quota_guard,
         )
 
         # Agents (all backed by Gemini 4 Neon via agy)
@@ -252,8 +253,9 @@ class Orchestrator:
 
         self._is_running = True
         logger.info("BOOT SEQUENCE COMPLETE")
+        fb_note = " + Claude Code fallback" if self.agy_runner.claude_fallback_enabled else ""
         self.notifier.send_message(
-            f"Bot v2 started (Antigravity CLI + Gemini 4 Neon).\n"
+            f"Bot v2 started (Antigravity CLI + Gemini 4 Neon{fb_note}).\n"
             f"Universe: {len(universe)} stocks | Quota: 5h={quota.five_hour_pct}% / wk={quota.weekly_pct}%.\n"
             f"Session: {self.session_id}"
         )
@@ -466,11 +468,15 @@ class Orchestrator:
                 return
 
             quota = self.quota_guard.check_quota(save_snapshot=True)
-            if not quota.auth_ok or quota.is_exhausted:
+            if (not quota.auth_ok or quota.is_exhausted) and not self.agy_runner.claude_fallback_enabled:
                 logger.warning(
                     f"Skipping agent cycle: quota/auth status = {quota.alert_level} ({quota.error_message})"
                 )
                 return
+            if not quota.auth_ok or quota.is_exhausted:
+                logger.warning(
+                    f"Antigravity status={quota.alert_level}; continuing via Claude Code fallback"
+                )
 
             self.llm_logger.set_day_number(self._get_day_number())
             logger.info(f"--- Agentic Trading Cycle ({trigger_reason}) ---")
@@ -880,14 +886,14 @@ class Orchestrator:
             return
         try:
             new_token = self.dhan_auth.force_refresh()
-            if self.data_client and hasattr(self.data_client, "dhan"):
-                dhan = self.data_client.dhan
-                dhan.access_token = new_token
-                if isinstance(getattr(dhan, "header", None), dict):
-                    dhan.header["access-token"] = new_token
-                session = getattr(dhan, "session", None)
-                if session is not None and hasattr(session, "headers"):
-                    session.headers["access-token"] = new_token
+            if self.data_client:
+                if hasattr(self.data_client, "refresh_access_token"):
+                    self.data_client.refresh_access_token(new_token)
+                elif hasattr(self.data_client, "dhan"):
+                    dhan = self.data_client.dhan
+                    dhan.access_token = new_token
+                    if isinstance(getattr(dhan, "header", None), dict):
+                        dhan.header["access-token"] = new_token
                 logger.info("Dhan token refreshed and wired into data client")
         except Exception as e:
             logger.error(f"Dhan token refresh failed: {e}")
@@ -897,7 +903,7 @@ class Orchestrator:
     def _run_premarket_research(self):
         try:
             quota = self.quota_guard.check_quota(save_snapshot=True)
-            if not quota.auth_ok or quota.is_exhausted:
+            if (not quota.auth_ok or quota.is_exhausted) and not self.agy_runner.claude_fallback_enabled:
                 return
             result = self.premarket_agent.run()
             logger.info(f"Pre-market analyst: {result.status} ({result.duration_seconds:.1f}s)")
@@ -907,7 +913,7 @@ class Orchestrator:
     def _run_strategy_review_daily(self):
         try:
             quota = self.quota_guard.check_quota(save_snapshot=True)
-            if not quota.auth_ok or quota.is_exhausted:
+            if (not quota.auth_ok or quota.is_exhausted) and not self.agy_runner.claude_fallback_enabled:
                 return
             result = self.strategy_agent.run_daily()
             logger.info(f"Strategy review (daily): {result.status} ({result.duration_seconds:.1f}s)")
@@ -917,7 +923,7 @@ class Orchestrator:
     def _run_strategy_review_weekly(self):
         try:
             quota = self.quota_guard.check_quota(save_snapshot=True)
-            if not quota.auth_ok or quota.is_exhausted:
+            if (not quota.auth_ok or quota.is_exhausted) and not self.agy_runner.claude_fallback_enabled:
                 return
             result = self.strategy_agent.run_weekly()
             logger.info(f"Strategy review (weekly): {result.status} ({result.duration_seconds:.1f}s)")

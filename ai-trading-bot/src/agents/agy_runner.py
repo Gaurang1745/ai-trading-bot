@@ -128,10 +128,11 @@ class AgyCircuitBreaker:
 
 @dataclass
 class AgyAgentRun:
-    """Complete record of one `agy` agent turn or one-shot invocation."""
+    """Complete record of one agent turn or one-shot invocation (`agy` or `claude` fallback)."""
     agent_name: str
     model: str
     started_at: datetime
+    provider: str = "agy"  # "agy" | "claude"
     finished_at: Optional[datetime] = None
     exit_code: Optional[int] = None
     duration_seconds: float = 0.0
@@ -238,6 +239,152 @@ def parse_stream_json_events(lines: list[str]) -> dict:
     }
 
 
+def _flatten_claude_tool_content(content: Any) -> str:
+    """Flatten Claude tool_result content (string or list of content blocks) into text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text") or item.get("content") or item))
+            else:
+                parts.append(str(item))
+        return "\n".join(parts)
+    return str(content)
+
+
+def parse_claude_stream_json_events(lines: list[str]) -> dict:
+    """
+    Parse NDJSON events from `claude -p --output-format stream-json --verbose`.
+    Produces the exact same normalized dict schema as `parse_stream_json_events`
+    so dashboard trajectories, DB telemetry, and structured_output work identically.
+    """
+    session_id = ""
+    steps: list[dict] = []
+    tool_steps_by_id: dict[str, dict] = {}
+    tool_calls_count = 0
+    step_idx = 0
+    text_chunks: list[str] = []
+    result_ev: Optional[dict] = None
+
+    for raw in lines:
+        line = (raw or "").strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        ev_type = ev.get("type")
+        if ev.get("session_id"):
+            session_id = str(ev["session_id"])
+
+        if ev_type == "assistant":
+            msg = ev.get("message") or {}
+            for blk in msg.get("content") or []:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "tool_use":
+                    step_idx += 1
+                    tool_calls_count += 1
+                    entry: dict[str, Any] = {
+                        "step_index": step_idx,
+                        "step_type": "tool",
+                        "tool_name": blk.get("name") or "",
+                        "parameters": blk.get("input"),
+                        "output_preview": "",
+                    }
+                    tid = blk.get("id")
+                    if tid:
+                        tool_steps_by_id[str(tid)] = entry
+                    steps.append(entry)
+                elif btype == "text":
+                    txt = str(blk.get("text") or "")
+                    if txt:
+                        text_chunks.append(txt)
+                        step_idx += 1
+                        steps.append({
+                            "step_index": step_idx,
+                            "step_type": "agent_response",
+                            "text_preview": txt[:1000],
+                        })
+        elif ev_type == "user":
+            msg = ev.get("message") or {}
+            for blk in msg.get("content") or []:
+                if not isinstance(blk, dict) or blk.get("type") != "tool_result":
+                    continue
+                tid = str(blk.get("tool_use_id") or "")
+                out_text = _flatten_claude_tool_content(blk.get("content"))
+                target_step = tool_steps_by_id.get(tid)
+                if target_step is not None:
+                    target_step["output_preview"] = out_text[:1500]
+                    if blk.get("is_error"):
+                        target_step["error"] = out_text[:500]
+        elif ev_type == "result":
+            result_ev = ev
+
+    if result_ev is None:
+        return {
+            "conversation_id": session_id,
+            "status": "ERROR",
+            "response": "".join(text_chunks),
+            "structured_output": None,
+            "error": "No terminal result event received from claude stream-json",
+            "usage": {},
+            "model": "",
+            "duration_seconds": 0.0,
+            "tool_calls_count": tool_calls_count,
+            "steps": steps,
+        }
+
+    is_err = bool(result_ev.get("is_error")) or result_ev.get("subtype") != "success"
+    resp_text = str(result_ev.get("result") or "".join(text_chunks))
+    structured = result_ev.get("structured_output")
+    if not isinstance(structured, dict):
+        structured = None
+
+    raw_usage = result_ev.get("usage") or {}
+    in_tok = int(raw_usage.get("input_tokens") or 0) + int(raw_usage.get("cache_creation_input_tokens") or 0)
+    out_tok = int(raw_usage.get("output_tokens") or 0)
+    cache_read = int(raw_usage.get("cache_read_input_tokens") or 0)
+    usage = {
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "thinking_tokens": 0,
+        "cache_read_tokens": cache_read,
+        "total_tokens": in_tok + out_tok,
+    }
+
+    model_usage = result_ev.get("modelUsage") or {}
+    resolved_model = next(iter(model_usage.keys()), "") if isinstance(model_usage, dict) else ""
+
+    err_msg = None
+    if is_err:
+        errs = result_ev.get("errors")
+        if isinstance(errs, list) and errs:
+            err_msg = "; ".join(str(x) for x in errs[:3])
+        else:
+            err_msg = resp_text or str(result_ev.get("subtype") or "Claude CLI error")
+
+    return {
+        "conversation_id": session_id,
+        "status": "ERROR" if is_err else "SUCCESS",
+        "response": resp_text,
+        "structured_output": structured,
+        "error": err_msg,
+        "usage": usage,
+        "model": resolved_model,
+        "duration_seconds": round(float(result_ev.get("duration_ms") or 0.0) / 1000.0, 2),
+        "tool_calls_count": tool_calls_count,
+        "steps": steps,
+    }
+
+
 def _extract_json_fallback(text: str) -> Optional[dict]:
     """Extract JSON dict from text response if structured_output was not returned."""
     if not text:
@@ -283,12 +430,14 @@ class AgyAgentRunner:
         email_notifier=None,
         project_root: Optional[str] = None,
         session_id: str = "",
+        quota_guard=None,
     ):
         self.config = config
         self.db = db
         self.llm_logger = llm_logger
         self.notifier = notifier
         self.email_notifier = email_notifier
+        self.quota_guard = quota_guard
         self.session_id = session_id or datetime.now().strftime("%Y%m%d_%H%M%S")
 
         self.project_root = project_root or os.path.dirname(
@@ -297,6 +446,15 @@ class AgyAgentRunner:
         agy_cfg = config.get("agy", {})
         self.agy_bin = agy_cfg.get("binary", "agy")
         self.default_model = agy_cfg.get("default_model", "gemini-4-neon-high")
+        self.quota_failover_pct = float(agy_cfg.get("quota_failover_pct", 2.0))
+
+        claude_cfg = config.get("claude_fallback", {})
+        self.claude_fallback_enabled = bool(claude_cfg.get("enabled", False))
+        self.claude_bin = claude_cfg.get("binary", "claude")
+        self.claude_default_model = claude_cfg.get("default_model", "sonnet")
+        self.claude_effort = claude_cfg.get("effort", "high")
+        self.claude_models: dict[str, str] = dict(claude_cfg.get("models") or {})
+
         self.log_dir = config.get("logging", {}).get("log_dir", "logs")
         if not os.path.isabs(self.log_dir):
             self.log_dir = os.path.join(self.project_root, self.log_dir)
@@ -305,6 +463,226 @@ class AgyAgentRunner:
         self._traj_seq = 0
         self._seq_lock = threading.Lock()
         self._role_settings_cache: dict[str, str] = {}
+        self._role_prompt_cache: dict[str, str] = {}
+        self._failover_notified_dates: set[str] = set()
+
+    def should_prefer_claude_fallback(self) -> tuple[bool, str]:
+        """Return (True, reason) when Claude Code fallback should be used instead of `agy`."""
+        if not self.claude_fallback_enabled:
+            return False, ""
+        if not self.quota_guard:
+            return False, ""
+        quota = self.quota_guard.get_last_status()
+        if quota is None:
+            try:
+                quota = self.quota_guard.check_quota(save_snapshot=False)
+            except Exception:
+                return False, ""
+        if not quota.auth_ok:
+            return True, f"agy auth unavailable ({quota.alert_level})"
+        if quota.is_exhausted:
+            return True, f"agy Gemini quota exhausted (5h={quota.five_hour_pct}%, wk={quota.weekly_pct}%)"
+        min_pct = quota.min_remaining_pct
+        if min_pct is not None and min_pct <= self.quota_failover_pct:
+            return True, f"agy Gemini quota {min_pct}% <= {self.quota_failover_pct}% failover threshold"
+        return False, ""
+
+    def _notify_failover_once(self, reason: str) -> None:
+        """Send at most one failover notification per trading date."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        if today in self._failover_notified_dates:
+            return
+        self._failover_notified_dates.add(today)
+        msg = (
+            f"Multi-provider failover active: switching runs from Antigravity CLI (Gemini) "
+            f"to Claude Code CLI (Anthropic Max subscription).\n"
+            f"Reason: {reason}\n"
+            f"Will automatically return to Gemini 4 Neon once Antigravity quota recovers."
+        )
+        logger.warning(msg)
+        if self.notifier:
+            try:
+                self.notifier.send_message(msg)
+            except Exception:
+                pass
+        if self.email_notifier:
+            try:
+                self.email_notifier.send_email("[AI Trading Bot] Failover Active -> Claude Code", msg)
+            except Exception:
+                pass
+
+    def _get_claude_model(self, agent_name: str) -> str:
+        return self.claude_models.get(agent_name, self.claude_default_model)
+
+    def _load_claude_system_prompt(self, agent_name: str) -> str:
+        """Read `.agents/agents/<role>/agent.md`, strip YAML frontmatter, adapt tool names for Claude."""
+        if agent_name in self._role_prompt_cache:
+            return self._role_prompt_cache[agent_name]
+        md_path = os.path.join(self.project_root, ".agents", "agents", agent_name, "agent.md")
+        body = ""
+        if os.path.exists(md_path):
+            with open(md_path, "r", encoding="utf-8") as f:
+                raw = f.read()
+            if raw.startswith("---"):
+                parts = raw.split("---", 2)
+                body = parts[2].strip() if len(parts) >= 3 else raw.strip()
+            else:
+                body = raw.strip()
+        if not body:
+            body = f"You are the {agent_name} agent for an Indian equity paper-trading system."
+        body += (
+            "\n\nTool environment note: Your web research tools are `WebSearch` and `WebFetch`, "
+            "and all trading/market/portfolio tools are exposed via the `trading-mcp` MCP server."
+        )
+        self._role_prompt_cache[agent_name] = body
+        return body
+
+    @staticmethod
+    def _load_json_schema_str(json_schema: Optional[str]) -> Optional[str]:
+        if not json_schema:
+            return None
+        s = json_schema.strip()
+        if os.path.isfile(s):
+            try:
+                with open(s, "r", encoding="utf-8") as f:
+                    return json.dumps(json.load(f), separators=(",", ":"))
+            except Exception as e:
+                logger.warning(f"Failed loading JSON schema file {s}: {e}")
+                return None
+        return s
+
+    @staticmethod
+    def _claude_disallowed_tools(agent_name: str) -> list[str]:
+        denied = []
+        for tool in ROLE_DENY_MCP_TOOLS.get(agent_name, []):
+            if tool.startswith("mcp_trading-mcp_"):
+                denied.append("mcp__trading-mcp__" + tool[len("mcp_trading-mcp_"):])
+            else:
+                denied.append(tool)
+        return denied
+
+    def _run_claude_once(
+        self,
+        agent_name: str,
+        prompt: str,
+        json_schema: Optional[str] = None,
+        timeout_seconds: int = 300,
+        trigger_reason: str = "scheduled",
+        resume_session_id: Optional[str] = None,
+        persist_session: bool = False,
+    ) -> AgyAgentRun:
+        """Execute one headless Claude Code CLI run (Anthropic Max OAuth, zero API calls)."""
+        chosen_model = self._get_claude_model(agent_name)
+        run = AgyAgentRun(
+            agent_name=agent_name,
+            model=chosen_model,
+            provider="claude",
+            started_at=datetime.now(),
+            trigger_reason=trigger_reason,
+        )
+
+        claude_mcp_cfg = os.path.join(self.project_root, ".claude", "mcp_config.json")
+        sys_prompt = self._load_claude_system_prompt(agent_name)
+        denied_mcp = self._claude_disallowed_tools(agent_name)
+
+        cmd = [
+            self.claude_bin,
+            "-p",
+            "--model", chosen_model,
+            "--effort", self.claude_effort,
+            "--output-format", "stream-json",
+            "--verbose",
+            "--tools", "WebSearch,WebFetch",
+            "--allowedTools", "WebSearch,WebFetch,mcp__trading-mcp__*",
+            "--permission-mode", "dontAsk",
+            "--disable-slash-commands",
+            "--system-prompt", sys_prompt,
+        ]
+        if os.path.exists(claude_mcp_cfg):
+            cmd.extend(["--mcp-config", claude_mcp_cfg, "--strict-mcp-config"])
+        if denied_mcp:
+            cmd.extend(["--disallowedTools", ",".join(denied_mcp)])
+        schema_str = self._load_json_schema_str(json_schema)
+        if schema_str:
+            cmd.extend(["--json-schema", schema_str])
+        if resume_session_id:
+            cmd.extend(["--resume", resume_session_id])
+        elif not persist_session:
+            cmd.append("--no-session-persistence")
+
+        # Strip ANTHROPIC_API_KEY so Claude Code ALWAYS uses Anthropic Max OAuth subscription
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+
+        logger.info(
+            f"ClaudeAgent '{agent_name}' starting (model={chosen_model}, effort={self.claude_effort}, "
+            f"resume={bool(resume_session_id)}, timeout={timeout_seconds}s, trigger={trigger_reason})"
+        )
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=self.project_root,
+                env=env,
+            )
+            timer = threading.Timer(timeout_seconds + 15, self._kill_proc, [proc, f"claude:{agent_name}"])
+            timer.start()
+            try:
+                stdout, stderr = proc.communicate(input=prompt)
+                run.stderr = stderr or ""
+                run.exit_code = proc.returncode
+            finally:
+                timer.cancel()
+
+            run.finished_at = datetime.now()
+            run.duration_seconds = round((run.finished_at - run.started_at).total_seconds(), 2)
+
+            parsed = parse_claude_stream_json_events((stdout or "").splitlines())
+            run.conversation_id = parsed["conversation_id"]
+            if parsed.get("model"):
+                run.model = parsed["model"]
+            run.response = parsed["response"]
+            run.structured_output = parsed["structured_output"] or _extract_json_fallback(run.response)
+            run.steps = parsed["steps"]
+            run.tool_calls_count = parsed["tool_calls_count"]
+
+            usage = parsed["usage"]
+            run.input_tokens = int(usage.get("input_tokens") or 0)
+            run.output_tokens = int(usage.get("output_tokens") or 0)
+            run.thinking_tokens = int(usage.get("thinking_tokens") or 0)
+            run.cache_read_tokens = int(usage.get("cache_read_tokens") or 0)
+            run.total_tokens = int(usage.get("total_tokens") or (run.input_tokens + run.output_tokens))
+
+            if proc.returncode == 0 and parsed["status"] == "SUCCESS":
+                run.status = "SUCCESS"
+            elif proc.returncode in (-9, 137):
+                run.status = "TIMEOUT"
+                run.error_message = f"Claude CLI timed out after {timeout_seconds}s"
+            else:
+                err_txt = str(parsed.get("error") or run.stderr or f"Exit code {proc.returncode}")
+                low = err_txt.lower()
+                if any(k in low for k in ("rate limit", "usage limit", "limit reached", "quota", "overloaded")):
+                    run.status = "EXHAUSTED"
+                else:
+                    run.status = "ERROR"
+                run.error_message = err_txt[:500]
+        except FileNotFoundError:
+            run.finished_at = datetime.now()
+            run.duration_seconds = round((run.finished_at - run.started_at).total_seconds(), 2)
+            run.status = "ERROR"
+            run.error_message = f"'{self.claude_bin}' CLI not found on PATH."
+        except Exception as e:
+            run.finished_at = datetime.now()
+            run.duration_seconds = round((run.finished_at - run.started_at).total_seconds(), 2)
+            run.status = "ERROR"
+            run.error_message = str(e)[:500]
+
+        return run
 
     def _get_role_settings_file(self, agent_name: str) -> str:
         """Write a session-only `--settings` JSON file enforcing per-role tool boundaries."""
@@ -338,11 +716,99 @@ class AgyAgentRunner:
         call_type: Optional[str] = None,
         conversation_id: Optional[str] = None,
     ) -> AgyAgentRun:
-        """Execute a single headless `agy -p` run with full trajectory logging."""
+        """
+        Execute a headless agent run:
+          - Primary: Antigravity CLI (`agy`) when Gemini quota is healthy
+          - Automatic fallback: Claude Code CLI (`claude` on Max subscription)
+            whenever `agy` quota <= `quota_failover_pct`, auth is down, or `agy` fails.
+        """
+        prefer_claude, reason = self.should_prefer_claude_fallback()
+        if prefer_claude:
+            self._notify_failover_once(reason)
+            run = self._run_claude_once(
+                agent_name=agent_name,
+                prompt=prompt,
+                json_schema=json_schema,
+                timeout_seconds=timeout_seconds,
+                trigger_reason=trigger_reason,
+                persist_session=False,
+            )
+            if run.status == "SUCCESS":
+                self.circuit_breaker.record_success()
+            else:
+                self.circuit_breaker.record_failure(run.error_message or run.status)
+            self._record_run(run, prompt, call_type=call_type or agent_name.upper())
+            logger.info(
+                f"ClaudeAgent '{agent_name}' finished: {run.status} ({run.duration_seconds:.1f}s, "
+                f"model={run.model}, tools={run.tool_calls_count}, tok={run.input_tokens}+{run.output_tokens}, cache={run.cache_read_tokens})"
+            )
+            return run
+
+        run = self._run_agy_once(
+            agent_name=agent_name,
+            prompt=prompt,
+            model=model,
+            json_schema=json_schema,
+            timeout_seconds=timeout_seconds,
+            trigger_reason=trigger_reason,
+            conversation_id=conversation_id,
+        )
+
+        # Reactive failover if agy hit quota/error/timeout mid-run
+        if run.status != "SUCCESS" and self.claude_fallback_enabled:
+            fail_reason = f"agy '{agent_name}' returned {run.status}: {(run.error_message or '')[:160]}"
+            logger.warning(f"{fail_reason} — failing over to Claude Code CLI")
+            self._notify_failover_once(fail_reason)
+            fb_run = self._run_claude_once(
+                agent_name=agent_name,
+                prompt=prompt,
+                json_schema=json_schema,
+                timeout_seconds=timeout_seconds,
+                trigger_reason=trigger_reason,
+                persist_session=False,
+            )
+            if fb_run.status == "SUCCESS":
+                self.circuit_breaker.record_success()
+                self._record_run(fb_run, prompt, call_type=call_type or agent_name.upper())
+                logger.info(
+                    f"ClaudeAgent fallback '{agent_name}' succeeded: ({fb_run.duration_seconds:.1f}s, "
+                    f"model={fb_run.model}, tools={fb_run.tool_calls_count})"
+                )
+                return fb_run
+            # Both failed — record failure and return fallback error context
+            fb_run.error_message = f"agy({run.error_message}) | claude({fb_run.error_message})"[:500]
+            self.circuit_breaker.record_failure(fb_run.error_message)
+            self._record_run(fb_run, prompt, call_type=call_type or agent_name.upper())
+            return fb_run
+
+        if run.status == "SUCCESS":
+            self.circuit_breaker.record_success()
+        else:
+            self.circuit_breaker.record_failure(run.error_message or run.status)
+
+        self._record_run(run, prompt, call_type=call_type or agent_name.upper())
+        logger.info(
+            f"AgyAgent '{agent_name}' finished: {run.status} ({run.duration_seconds:.1f}s, "
+            f"tools={run.tool_calls_count}, tok={run.input_tokens}+{run.output_tokens}, cache={run.cache_read_tokens})"
+        )
+        return run
+
+    def _run_agy_once(
+        self,
+        agent_name: str,
+        prompt: str,
+        model: Optional[str] = None,
+        json_schema: Optional[str] = None,
+        timeout_seconds: int = 300,
+        trigger_reason: str = "scheduled",
+        conversation_id: Optional[str] = None,
+    ) -> AgyAgentRun:
+        """Execute a single headless `agy -p` run (without recording or failing over)."""
         chosen_model = model or self.default_model
         run = AgyAgentRun(
             agent_name=agent_name,
             model=chosen_model,
+            provider="agy",
             started_at=datetime.now(),
             trigger_reason=trigger_reason,
         )
@@ -404,11 +870,9 @@ class AgyAgentRunner:
 
             if proc.returncode == 0 and parsed["status"] == "SUCCESS":
                 run.status = "SUCCESS"
-                self.circuit_breaker.record_success()
             elif proc.returncode in (-9, 137) or "timeout" in str(parsed.get("error") or "").lower():
                 run.status = "TIMEOUT"
                 run.error_message = parsed.get("error") or f"Timed out after {timeout_seconds}s"
-                self.circuit_breaker.record_failure(run.error_message)
             else:
                 err_txt = str(parsed.get("error") or run.stderr or f"Exit code {proc.returncode}")
                 if "quota" in err_txt.lower() or "exhausted" in err_txt.lower() or "rate limit" in err_txt.lower():
@@ -416,26 +880,18 @@ class AgyAgentRunner:
                 else:
                     run.status = "ERROR"
                 run.error_message = err_txt[:500]
-                self.circuit_breaker.record_failure(run.error_message)
 
         except FileNotFoundError:
             run.finished_at = datetime.now()
             run.duration_seconds = round((run.finished_at - run.started_at).total_seconds(), 2)
             run.status = "ERROR"
             run.error_message = f"'{self.agy_bin}' CLI not found on PATH."
-            self.circuit_breaker.record_failure(run.error_message)
         except Exception as e:
             run.finished_at = datetime.now()
             run.duration_seconds = round((run.finished_at - run.started_at).total_seconds(), 2)
             run.status = "ERROR"
             run.error_message = str(e)[:500]
-            self.circuit_breaker.record_failure(run.error_message)
 
-        self._record_run(run, prompt, call_type=call_type or agent_name.upper())
-        logger.info(
-            f"AgyAgent '{agent_name}' finished: {run.status} ({run.duration_seconds:.1f}s, "
-            f"tools={run.tool_calls_count}, tok={run.input_tokens}+{run.output_tokens}, cache={run.cache_read_tokens})"
-        )
         return run
 
     def run_agents_parallel(self, specs: list[dict], max_concurrent: int = 3) -> list[AgyAgentRun]:
@@ -592,6 +1048,7 @@ class AgyAgentRunner:
 
         payload = {
             "agent_name": run.agent_name,
+            "provider": run.provider,
             "model": run.model,
             "trigger_reason": run.trigger_reason,
             "conversation_id": run.conversation_id,
@@ -660,6 +1117,57 @@ class AgyPersistentSession:
         self._turns_used: int = 0
         self._conversation_id: str = ""
         self._prev_usage = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0}
+        # Claude Code `--resume` fallback session continuity
+        self._claude_session_id: str = ""
+        self._claude_session_date: Optional[str] = None
+        self._claude_turns_used: int = 0
+
+    def _ask_claude(self, prompt: str, trigger_reason: str, call_type: str) -> AgyAgentRun:
+        """Execute a persistent PM turn on Claude Code CLI using `--resume <session_id>`."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self._claude_session_date != today or self._claude_turns_used >= self.max_turns:
+            self._claude_session_id = ""
+            self._claude_session_date = today
+            self._claude_turns_used = 0
+
+        resume_id = self._claude_session_id or None
+        run = self.runner._run_claude_once(
+            agent_name=self.agent_name,
+            prompt=prompt,
+            timeout_seconds=self.turn_timeout_seconds,
+            trigger_reason=trigger_reason,
+            resume_session_id=resume_id,
+            persist_session=True,
+        )
+        # If resuming a stale/expired session failed, retry fresh once
+        if run.status != "SUCCESS" and resume_id:
+            logger.warning(f"Claude --resume {resume_id} failed ({run.error_message}); retrying fresh session")
+            self._claude_session_id = ""
+            self._claude_turns_used = 0
+            run = self.runner._run_claude_once(
+                agent_name=self.agent_name,
+                prompt=prompt,
+                timeout_seconds=self.turn_timeout_seconds,
+                trigger_reason=trigger_reason,
+                resume_session_id=None,
+                persist_session=True,
+            )
+
+        if run.status == "SUCCESS":
+            self._claude_session_id = run.conversation_id or self._claude_session_id
+            self._claude_session_date = today
+            self._claude_turns_used += 1
+            self.runner.circuit_breaker.record_success()
+        else:
+            self.runner.circuit_breaker.record_failure(run.error_message or run.status)
+
+        self.runner._record_run(run, prompt, call_type=call_type)
+        logger.info(
+            f"Persistent Claude '{self.agent_name}' turn #{self._claude_turns_used}: {run.status} "
+            f"({run.duration_seconds:.1f}s, model={run.model}, tools={run.tool_calls_count}, "
+            f"tok={run.input_tokens}+{run.output_tokens}, cache={run.cache_read_tokens})"
+        )
+        return run
 
     def _ensure_started(self) -> None:
         today = datetime.now().strftime("%Y-%m-%d")
@@ -700,11 +1208,18 @@ class AgyPersistentSession:
         self._prev_usage = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0}
 
     def ask(self, prompt: str, trigger_reason: str = "scheduled", call_type: str = "TRADING_DECISION") -> AgyAgentRun:
-        """Send one prompt turn to the warm session and wait for its `result` event."""
+        """Send one prompt turn to the warm session (with automatic failover to Claude Code)."""
         with self._lock:
+            prefer_claude, reason = self.runner.should_prefer_claude_fallback()
+            if prefer_claude:
+                self._close_agy_proc()
+                self.runner._notify_failover_once(reason)
+                return self._ask_claude(prompt, trigger_reason=trigger_reason, call_type=call_type)
+
             run = AgyAgentRun(
                 agent_name=self.agent_name,
                 model=self.model,
+                provider="agy",
                 started_at=datetime.now(),
                 trigger_reason=trigger_reason,
             )
@@ -776,28 +1291,36 @@ class AgyPersistentSession:
                         "cache_read_tokens": c_cache,
                     }
                     self._turns_used += 1
+                    self._claude_session_id = ""
+                    self._claude_turns_used = 0
                     run.status = "SUCCESS"
                     run.exit_code = 0
                     self.runner.circuit_breaker.record_success()
                 elif timed_out:
                     run.status = "TIMEOUT"
                     run.error_message = f"Persistent turn timed out after {self.turn_timeout_seconds}s"
-                    self.runner.circuit_breaker.record_failure(run.error_message)
-                    self.close()
+                    self._close_agy_proc()
                 else:
                     err_txt = str(parsed.get("error") or "Persistent agy turn failed")
                     run.status = "EXHAUSTED" if ("quota" in err_txt.lower() or "exhausted" in err_txt.lower()) else "ERROR"
                     run.error_message = err_txt[:500]
-                    self.runner.circuit_breaker.record_failure(run.error_message)
-                    self.close()
+                    self._close_agy_proc()
 
             except Exception as e:
                 run.finished_at = datetime.now()
                 run.duration_seconds = round((run.finished_at - run.started_at).total_seconds(), 2)
                 run.status = "ERROR"
                 run.error_message = str(e)[:500]
-                self.runner.circuit_breaker.record_failure(run.error_message)
-                self.close()
+                self._close_agy_proc()
+
+            if run.status != "SUCCESS" and self.runner.claude_fallback_enabled:
+                fail_reason = f"Persistent agy '{self.agent_name}' returned {run.status}: {(run.error_message or '')[:160]}"
+                logger.warning(f"{fail_reason} — failing over turn to Claude Code CLI")
+                self.runner._notify_failover_once(fail_reason)
+                return self._ask_claude(prompt, trigger_reason=trigger_reason, call_type=call_type)
+
+            if run.status != "SUCCESS":
+                self.runner.circuit_breaker.record_failure(run.error_message or run.status)
 
             self.runner._record_run(run, prompt, call_type=call_type)
             logger.info(
@@ -807,8 +1330,8 @@ class AgyPersistentSession:
             )
             return run
 
-    def close(self) -> None:
-        """Close stdin and terminate the child process cleanly."""
+    def _close_agy_proc(self) -> None:
+        """Close stdin and terminate the `agy` child process cleanly (preserving Claude resume state)."""
         if self._proc is not None:
             try:
                 if self._proc.stdin and not self._proc.stdin.closed:
@@ -821,3 +1344,9 @@ class AgyPersistentSession:
                     pass
             self._proc = None
             self._turns_used = 0
+
+    def close(self) -> None:
+        """Close child processes and reset both `agy` and Claude resume sessions."""
+        self._close_agy_proc()
+        self._claude_session_id = ""
+        self._claude_turns_used = 0

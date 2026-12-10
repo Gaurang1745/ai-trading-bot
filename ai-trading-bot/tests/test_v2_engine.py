@@ -25,7 +25,13 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.agents.agy_runner import parse_stream_json_events
+from src.agents.agy_runner import (
+    AgyAgentRun,
+    AgyAgentRunner,
+    parse_claude_stream_json_events,
+    parse_stream_json_events,
+)
+from src.agents.quota_guard import QuotaStatus
 from src.agents.playbook import PlaybookManager
 from src.agents.quota_guard import QuotaGuard
 from src.database.db import Database
@@ -478,6 +484,156 @@ class TestQuotaGuardAndRunner:
         assert parsed["structured_output"]["market_bias"] == "BULLISH"
         assert parsed["usage"]["cache_read_tokens"] == 800
 
+    def test_parse_claude_stream_json_events(self):
+        lines = [
+            json.dumps({"type": "system", "subtype": "init", "session_id": "claude-sess-42"}),
+            json.dumps({
+                "type": "assistant",
+                "session_id": "claude-sess-42",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_01",
+                            "name": "mcp__trading-mcp__get_stock_pack",
+                            "input": {"symbol": "RELIANCE"},
+                        }
+                    ]
+                },
+            }),
+            json.dumps({
+                "type": "user",
+                "session_id": "claude-sess-42",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_01",
+                            "content": [{"type": "text", "text": "{\"ltp\": 1324.9}"}],
+                        }
+                    ]
+                },
+            }),
+            json.dumps({
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": "claude-sess-42",
+                "duration_ms": 5400,
+                "result": "{\"market_bias\": \"BULLISH\"}",
+                "structured_output": {"market_bias": "BULLISH"},
+                "usage": {
+                    "input_tokens": 500,
+                    "cache_creation_input_tokens": 200,
+                    "cache_read_input_tokens": 3500,
+                    "output_tokens": 250,
+                },
+                "modelUsage": {"claude-opus-4-6": {"inputTokens": 500}},
+            }),
+        ]
+        parsed = parse_claude_stream_json_events(lines)
+        assert parsed["status"] == "SUCCESS"
+        assert parsed["conversation_id"] == "claude-sess-42"
+        assert parsed["model"] == "claude-opus-4-6"
+        assert parsed["tool_calls_count"] == 1
+        assert parsed["steps"][0]["tool_name"] == "mcp__trading-mcp__get_stock_pack"
+        assert "1324.9" in parsed["steps"][0]["output_preview"]
+        assert parsed["structured_output"]["market_bias"] == "BULLISH"
+        assert parsed["usage"]["cache_read_tokens"] == 3500
+        assert parsed["usage"]["input_tokens"] == 700
+        assert parsed["duration_seconds"] == 5.4
+
+    def test_dual_provider_failover_and_recovery(self, tmp_env, tmp_path):
+        from datetime import datetime as _dt
+
+        qg = MagicMock()
+        # Start with Ultra at 0.77% -> triggers pre-flight failover to Claude
+        qg.get_last_status.return_value = QuotaStatus(
+            group_name="Gemini Models", five_hour_pct=100.0, weekly_pct=0.8, alert_level="EXHAUSTED", auth_ok=True
+        )
+        cfg = {
+            "agy": {"default_model": "gemini-4-neon-high", "quota_failover_pct": 2.0},
+            "claude_fallback": {
+                "enabled": True,
+                "default_model": "sonnet",
+                "models": {"portfolio-manager": "opus"},
+            },
+            "logging": {"log_dir": str(tmp_path / "logs")},
+        }
+        runner = AgyAgentRunner(config=cfg, db=tmp_env["db"], project_root=str(tmp_path), quota_guard=qg)
+
+        claude_calls = []
+        agy_calls = []
+
+        def fake_claude(agent_name, prompt, **kwargs):
+            claude_calls.append((agent_name, kwargs.get("resume_session_id")))
+            return AgyAgentRun(
+                agent_name=agent_name,
+                model="claude-opus-4-6",
+                provider="claude",
+                started_at=_dt.now(),
+                finished_at=_dt.now(),
+                status="SUCCESS",
+                conversation_id="claude-sess-99",
+                response='{"market_bias":"NEUTRAL"}',
+            )
+
+        def fake_agy(agent_name, prompt, **kwargs):
+            agy_calls.append(agent_name)
+            return AgyAgentRun(
+                agent_name=agent_name,
+                model="gemini-4-neon-high",
+                provider="agy",
+                started_at=_dt.now(),
+                finished_at=_dt.now(),
+                status="SUCCESS",
+                conversation_id="agy-conv-1",
+                response='{"market_bias":"BULLISH"}',
+            )
+
+        runner._run_claude_once = fake_claude
+        runner._run_agy_once = fake_agy
+
+        # 1. Pre-flight failover routes straight to Claude without wasting an agy call
+        r1 = runner.run_agent("portfolio-manager", "hello")
+        assert r1.provider == "claude"
+        assert r1.status == "SUCCESS"
+        assert len(agy_calls) == 0 and len(claude_calls) == 1
+
+        # 2. Persistent session preserves --resume across consecutive Claude failover turns
+        sess = runner.create_persistent_session("portfolio-manager")
+        s1 = sess.ask("turn 1")
+        s2 = sess.ask("turn 2")
+        assert s1.provider == "claude" and s2.provider == "claude"
+        assert claude_calls[-2][1] is None
+        assert claude_calls[-1][1] == "claude-sess-99"
+        sess.close()
+        assert sess._claude_session_id == ""
+
+        # 3. Once Gemini quota recovers to 100%, automatically returns to agy!
+        qg.get_last_status.return_value = QuotaStatus(
+            group_name="Gemini Models", five_hour_pct=100.0, weekly_pct=100.0, alert_level="OK", auth_ok=True
+        )
+        r2 = runner.run_agent("portfolio-manager", "back on neon")
+        assert r2.provider == "agy"
+        assert len(agy_calls) == 1
+
+        # 4. Reactive failover if agy unexpectedly fails mid-run
+        def failing_agy(agent_name, prompt, **kwargs):
+            return AgyAgentRun(
+                agent_name=agent_name,
+                model="gemini-4-neon-high",
+                provider="agy",
+                started_at=_dt.now(),
+                finished_at=_dt.now(),
+                status="EXHAUSTED",
+                error_message="5h quota exhausted",
+            )
+        runner._run_agy_once = failing_agy
+        r3 = runner.run_agent("portfolio-manager", "reactive failover")
+        assert r3.provider == "claude"
+        assert r3.status == "SUCCESS"
+
 
 # ─── 5. LIVE MCP SERVER HTTP INTEGRATION ───
 
@@ -525,6 +681,17 @@ class TestTradingMCPServerHTTP:
             text_out = payload["result"]["content"][0]["text"]
             parsed = json.loads(text_out)
             assert parsed["exact"] == "ATGL"
+
+            # Verify write_mcp_config creates BOTH .agents/mcp_config.json and .claude/mcp_config.json
+            import tempfile
+            with tempfile.TemporaryDirectory() as td:
+                srv.write_mcp_config(td)
+                agy_cfg = json.loads(open(os.path.join(td, ".agents", "mcp_config.json")).read())
+                claude_cfg = json.loads(open(os.path.join(td, ".claude", "mcp_config.json")).read())
+                assert agy_cfg["mcpServers"]["trading-mcp"]["serverUrl"] == srv.url
+                assert claude_cfg["mcpServers"]["trading-mcp"]["type"] == "http"
+                assert claude_cfg["mcpServers"]["trading-mcp"]["url"] == srv.url
+                assert claude_cfg["mcpServers"]["trading-mcp"]["headers"]["Authorization"] == f"Bearer {srv.auth_token}"
 
             # Verify thesis auto-creation via update_thesis & playbook update via toolbox
             pb_res = tb.update_playbook("add", "R99", "Test MCP playbook rule", evidence="pytest")
