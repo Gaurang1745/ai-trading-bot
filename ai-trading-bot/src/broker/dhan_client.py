@@ -50,19 +50,6 @@ class DhanDataClient:
         self.dhan = self._build_sdk_client(client_id, access_token)
         self.notifier = notifier
 
-    @staticmethod
-    def _build_sdk_client(client_id: str, access_token: str):
-        import dhanhq as dhanhq_pkg
-        DhanHQ = dhanhq_pkg.dhanhq
-        DhanContext = getattr(dhanhq_pkg, "DhanContext", None)
-        if DhanContext is not None:
-            return DhanHQ(DhanContext(client_id, access_token))
-        return DhanHQ(client_id=client_id, access_token=access_token)
-
-    def refresh_access_token(self, new_token: str) -> None:
-        """Swap in a refreshed Dhan access token cleanly across dhanhq 2.0.x and 2.1+."""
-        self.dhan = self._build_sdk_client(self._client_id, new_token)
-
         # Rate limiter: Dhan market-feed endpoints are sticky when bursted;
         # 1 req / 2s across all market-feed endpoints avoids "805 too many requests"
         self._limiter = RateLimiter(max_calls=1, period_seconds=2.0)
@@ -84,6 +71,19 @@ class DhanDataClient:
             "NSE:NIFTY IT": "NSE:NIFTYIT",
             "NSE:INDIA VIX": "NSE:INDIA VIX",
         }
+
+    @staticmethod
+    def _build_sdk_client(client_id: str, access_token: str):
+        import dhanhq as dhanhq_pkg
+        DhanHQ = dhanhq_pkg.dhanhq
+        DhanContext = getattr(dhanhq_pkg, "DhanContext", None)
+        if DhanContext is not None:
+            return DhanHQ(DhanContext(client_id, access_token))
+        return DhanHQ(client_id=client_id, access_token=access_token)
+
+    def refresh_access_token(self, new_token: str) -> None:
+        """Swap in a refreshed Dhan access token (keeps symbol maps & rate limiter)."""
+        self.dhan = self._build_sdk_client(self._client_id, new_token)
 
     def _ensure_mapping(self, keys: list[str]) -> None:
         """Ensure all keys have security_id mappings. Load instruments if needed."""
