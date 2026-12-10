@@ -446,7 +446,7 @@ class AgyAgentRunner:
         agy_cfg = config.get("agy", {})
         self.agy_bin = agy_cfg.get("binary", "agy")
         self.default_model = agy_cfg.get("default_model", "gemini-4-neon-high")
-        self.quota_failover_pct = float(agy_cfg.get("quota_failover_pct", 2.0))
+        self.quota_failover_pct = float(agy_cfg.get("quota_failover_pct", 0.0))
 
         claude_cfg = config.get("claude_fallback", {})
         self.claude_fallback_enabled = bool(claude_cfg.get("enabled", False))

@@ -65,6 +65,8 @@ class QuotaGuard:
         self.group_name = agy_cfg.get("quota_group", "Gemini Models")
         self.warning_pct = float(agy_cfg.get("quota_warning_pct", 25.0))
         self.critical_pct = float(agy_cfg.get("quota_critical_pct", 10.0))
+        # Only treat Gemini as EXHAUSTED when it is truly at/below this (default 0% = fully used)
+        self.exhausted_pct = float(agy_cfg.get("quota_exhausted_pct", 0.0))
 
         # Deduplicate alerts per (bucket_window, reset_time, level)
         self._sent_alerts: set[tuple[str, str, str]] = set()
@@ -181,7 +183,7 @@ class QuotaGuard:
         vals = [v for v in (five_h, weekly) if v is not None]
         min_pct = min(vals) if vals else 100.0
 
-        if min_pct <= 1.0:
+        if min_pct <= self.exhausted_pct:
             level = "EXHAUSTED"
         elif min_pct < self.critical_pct:
             level = "CRITICAL"
@@ -251,10 +253,10 @@ class QuotaGuard:
         # Determine which bucket(s) tripped
         triggers = []
         if status.weekly_pct is not None and status.weekly_pct < self.warning_pct:
-            lvl = "EXHAUSTED" if status.weekly_pct <= 1.0 else ("CRITICAL" if status.weekly_pct < self.critical_pct else "WARNING")
+            lvl = "EXHAUSTED" if status.weekly_pct <= self.exhausted_pct else ("CRITICAL" if status.weekly_pct < self.critical_pct else "WARNING")
             triggers.append(("weekly", status.weekly_pct, status.reset_time_weekly, lvl))
         if status.five_hour_pct is not None and status.five_hour_pct < self.warning_pct:
-            lvl = "EXHAUSTED" if status.five_hour_pct <= 1.0 else ("CRITICAL" if status.five_hour_pct < self.critical_pct else "WARNING")
+            lvl = "EXHAUSTED" if status.five_hour_pct <= self.exhausted_pct else ("CRITICAL" if status.five_hour_pct < self.critical_pct else "WARNING")
             triggers.append(("5h", status.five_hour_pct, status.reset_time_5h, lvl))
 
         for window, pct, reset_ts, lvl in triggers:

@@ -55,7 +55,8 @@ agy:
   quota_group: "Gemini Models"
   quota_warning_pct: 25.0           # Email + Telegram warning when 5h or weekly < 25%
   quota_critical_pct: 10.0          # Email + Telegram critical alert when < 10%
-  quota_failover_pct: 2.0           # Auto-failover to Claude Code when 5h or weekly <= 2%
+  quota_exhausted_pct: 0.0          # Gemini counts as EXHAUSTED only when fully used (0%)
+  quota_failover_pct: 0.0           # Use Gemini until fully exhausted; agy quota errors mid-run also fail over to Claude
   pm_persistent_session: true       # Keep warm daily stream-json session for KV-cache reuse
   pm_max_turns_per_session: 12
   pm_turn_timeout_seconds: 420

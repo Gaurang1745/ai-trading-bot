@@ -543,6 +543,37 @@ class TestQuotaGuardAndRunner:
         assert parsed["usage"]["input_tokens"] == 700
         assert parsed["duration_seconds"] == 5.4
 
+    def test_gemini_used_until_fully_exhausted(self, tmp_env, tmp_path):
+        qg = QuotaGuard(config={"agy": {}}, db=tmp_env["db"])
+
+        def usage(weekly_frac):
+            return json.dumps({
+                "status": "SUCCESS",
+                "command": {"name": "usage", "data": {"groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"window": "5h", "remaining_fraction": 1.0, "reset_time": "x"},
+                        {"window": "weekly", "remaining_fraction": weekly_frac, "reset_time": "y"},
+                    ],
+                }]}},
+            })
+
+        low = qg.parse_usage_output(usage(0.0077))
+        assert low.alert_level == "CRITICAL" and not low.is_exhausted
+        empty = qg.parse_usage_output(usage(0.0))
+        assert empty.is_exhausted
+
+        mock_qg = MagicMock()
+        runner = AgyAgentRunner(
+            config={"claude_fallback": {"enabled": True}, "logging": {"log_dir": str(tmp_path)}},
+            project_root=str(tmp_path),
+            quota_guard=mock_qg,
+        )
+        mock_qg.get_last_status.return_value = low
+        assert runner.should_prefer_claude_fallback()[0] is False
+        mock_qg.get_last_status.return_value = empty
+        assert runner.should_prefer_claude_fallback()[0] is True
+
     def test_dual_provider_failover_and_recovery(self, tmp_env, tmp_path):
         from datetime import datetime as _dt
 
