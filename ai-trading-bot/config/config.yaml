@@ -11,8 +11,8 @@ trading:
   products: ["CNC", "MIS"]
   max_position_pct: 0.20
   max_sector_pct: 0.35              # Max 35% of portfolio in one sector
-  max_deployed_pct: 0.80
-  min_cash_buffer_pct: 0.20
+  max_deployed_pct: 0.90
+  min_cash_buffer_pct: 0.10
   max_cnc_hold_days: 15
   unwind_phase_days: 5
   min_stock_price: 10
@@ -32,12 +32,13 @@ risk:
   daily_loss_limit_pct: 0.075
   default_sl_pct: 0.02
   min_sl_pct: 0.005
-  max_sl_pct: 0.05
+  max_sl_pct: 0.06
   min_confidence: 0.50
   min_risk_reward: 1.5
-  max_risk_per_trade_pct: 0.005     # 0.5% portfolio risk budget per trade (size_pct * sl_pct)
+  max_risk_per_trade_pct: 0.0075    # 0.75% portfolio risk budget per trade (size_pct * sl_pct)
   max_ltp_deviation_pct: 0.05       # Block LIMIT orders >5% away from live LTP
-  min_trail_gap_pct: 0.01           # 1.0% minimum gap between trailed SL and LTP
+  min_trail_gap_pct: 0.01           # 1.0% minimum gap between trailed SL and LTP (CNC)
+  min_mis_trail_gap_pct: 0.005      # 0.5% minimum gap between trailed SL and LTP (MIS intraday)
   event_trade_max_pct: 0.05         # Max 5% size when binary event is within 3 trading sessions
   event_trade_min_confidence: 0.70
 

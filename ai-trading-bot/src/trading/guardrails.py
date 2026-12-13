@@ -81,9 +81,10 @@ class GuardrailEngine:
         self._max_sl_pct = risk.get("max_sl_pct", 0.05)
         self._min_confidence = risk.get("min_confidence", 0.50)
         self._min_risk_reward = risk.get("min_risk_reward", 1.5)
-        self._max_risk_per_trade_pct = risk.get("max_risk_per_trade_pct", 0.005)
+        self._max_risk_per_trade_pct = risk.get("max_risk_per_trade_pct", 0.0075)
         self._max_ltp_deviation_pct = risk.get("max_ltp_deviation_pct", 0.05)
         self._min_trail_gap_pct = risk.get("min_trail_gap_pct", 0.01)
+        self._min_mis_trail_gap_pct = risk.get("min_mis_trail_gap_pct", 0.005)
         self._event_trade_max_pct = risk.get("event_trade_max_pct", 0.05)
         self._event_trade_min_confidence = risk.get("event_trade_min_confidence", 0.70)
         self._duplicate_window = config.get("resilience", {}).get(
@@ -196,7 +197,8 @@ class GuardrailEngine:
             )
             return ValidationResult(False, errors=errors, order=order)
 
-        # SL tightening + trail-gap floor + micro-adjust check
+        # SL tightening + trail-gap floor (1.0% CNC, 0.5% MIS) + micro-adjust check
+        effective_trail_gap = self._min_mis_trail_gap_pct if mis_positions else self._min_trail_gap_pct
         if new_sl is not None and entry > 0:
             if side == "BUY":
                 if current_sl and new_sl < current_sl:
@@ -205,10 +207,10 @@ class GuardrailEngine:
                         f"(current {current_sl}, requested {new_sl})"
                     )
                 if live_ltp > 0:
-                    max_allowed_sl = round(live_ltp * (1 - self._min_trail_gap_pct), 2)
+                    max_allowed_sl = round(live_ltp * (1 - effective_trail_gap), 2)
                     if new_sl > max_allowed_sl:
                         errors.append(
-                            f"BLOCKED: MODIFY SL {new_sl} violates {self._min_trail_gap_pct*100:.1f}% "
+                            f"BLOCKED: MODIFY SL {new_sl} violates {effective_trail_gap*100:.1f}% "
                             f"trail-gap floor below LTP {live_ltp:.2f} (max allowed {max_allowed_sl:.2f})"
                         )
                 if new_sl > entry:
@@ -222,10 +224,10 @@ class GuardrailEngine:
                         f"(current {current_sl}, requested {new_sl})"
                     )
                 if live_ltp > 0:
-                    min_allowed_sl = round(live_ltp * (1 + self._min_trail_gap_pct), 2)
+                    min_allowed_sl = round(live_ltp * (1 + effective_trail_gap), 2)
                     if new_sl < min_allowed_sl:
                         errors.append(
-                            f"BLOCKED: MODIFY SL {new_sl} violates {self._min_trail_gap_pct*100:.1f}% "
+                            f"BLOCKED: MODIFY SL {new_sl} violates {effective_trail_gap*100:.1f}% "
                             f"trail-gap floor above LTP {live_ltp:.2f} (min allowed {min_allowed_sl:.2f})"
                         )
 
@@ -489,8 +491,8 @@ class GuardrailEngine:
                     f"{self._max_position_pct*100:.0f}% of portfolio (INR {max_position:,.0f})"
                 )
 
-        # ─── CASH BUFFER & MAX DEPLOYED CHECK ───
-        if tx_type == "BUY" and position_value > 0 and portfolio_value > 0:
+        # ─── CASH BUFFER & MAX DEPLOYED CHECK (new entries only; never block short-cover BUY!) ───
+        if not is_closing_order and tx_type == "BUY" and position_value > 0 and portfolio_value > 0:
             cash = self.portfolio.get_available_cash()
             remaining_cash = cash - position_value
             min_cash = portfolio_value * self._min_cash_buffer_pct
@@ -521,8 +523,8 @@ class GuardrailEngine:
                     f"Limit: INR {daily_limit:,.0f}"
                 )
 
-        # ─── SECTOR CONCENTRATION ───
-        if tx_type == "BUY" and position_value > 0 and portfolio_value > 0:
+        # ─── SECTOR CONCENTRATION (new entries only; never block short-cover BUY!) ───
+        if not is_closing_order and tx_type == "BUY" and position_value > 0 and portfolio_value > 0:
             new_sector = self._sector_map.get(symbol, "")
             if new_sector:
                 current_sector_value = self._current_sector_exposure(new_sector)
@@ -661,29 +663,48 @@ class GuardrailEngine:
                             f"WARNING: {symbol} was exited recently ({exit_ts[:10]}). Verify new catalyst justifies re-entry."
                         )
 
-            # ─── UPCOMING BINARY EVENT GATE (earnings / concall / ex-date) ───
+            # ─── UPCOMING BINARY EVENT GATE ───
+            # Hard-block/cap genuine binary catalysts (EARNINGS / CONCALL / REGULATORY);
+            # warn-only on routine corporate actions (EX_DATE / BOARD_MEET).
             events = self._get_upcoming_events(symbol)
             if events:
-                today_iso = date.today().isoformat()
-                same_day_events = [e for e in events if str(e.get("event_date", ""))[:10] == today_iso]
-                if same_day_events:
-                    ev = same_day_events[0]
-                    errors.append(
-                        f"BLOCKED: Same-session binary event on {symbol} "
-                        f"({ev.get('event_type')}: {ev.get('details', '')[:100]})"
+                hard_types = {"EARNINGS", "CONCALL", "REGULATORY"}
+                hard_events = [
+                    e for e in events
+                    if str(e.get("event_type", "")).upper().strip() in hard_types
+                ]
+                soft_events = [
+                    e for e in events
+                    if str(e.get("event_type", "")).upper().strip() not in hard_types
+                ]
+                for se in soft_events:
+                    warnings.append(
+                        f"WARNING: Upcoming {se.get('event_type')} on {symbol} "
+                        f"({se.get('event_date')}): {str(se.get('details', ''))[:80]}"
                     )
-                else:
-                    # Within 3 trading sessions: event-trade constraints
-                    if portfolio_value > 0 and position_value > portfolio_value * self._event_trade_max_pct:
+                if hard_events:
+                    today_iso = date.today().isoformat()
+                    same_day_events = [
+                        e for e in hard_events if str(e.get("event_date", ""))[:10] == today_iso
+                    ]
+                    if same_day_events:
+                        ev = same_day_events[0]
                         errors.append(
-                            f"BLOCKED: Upcoming binary event on {symbol} ({events[0].get('event_date')}) — "
-                            f"event-trade size capped at {self._event_trade_max_pct*100:.0f}% of portfolio"
+                            f"BLOCKED: Same-session binary event on {symbol} "
+                            f"({ev.get('event_type')}: {ev.get('details', '')[:100]})"
                         )
-                    if confidence < self._event_trade_min_confidence:
-                        errors.append(
-                            f"BLOCKED: Upcoming binary event on {symbol} ({events[0].get('event_date')}) — "
-                            f"event-trade requires confidence >= {self._event_trade_min_confidence:.2f}"
-                        )
+                    else:
+                        # Within 3 trading sessions: event-trade constraints
+                        if portfolio_value > 0 and position_value > portfolio_value * self._event_trade_max_pct:
+                            errors.append(
+                                f"BLOCKED: Upcoming binary event on {symbol} ({hard_events[0].get('event_date')}) — "
+                                f"event-trade size capped at {self._event_trade_max_pct*100:.0f}% of portfolio"
+                            )
+                        if confidence < self._event_trade_min_confidence:
+                            errors.append(
+                                f"BLOCKED: Upcoming binary event on {symbol} ({hard_events[0].get('event_date')}) — "
+                                f"event-trade requires confidence >= {self._event_trade_min_confidence:.2f}"
+                            )
 
             # ─── EXPERIMENT PHASE CHECK ───
             exp = self.config.get("experiment", {})

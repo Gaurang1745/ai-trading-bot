@@ -420,6 +420,57 @@ class TestGuardrailsV2:
         final_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
         assert 999500.0 < final_cash < 1000500.0
 
+    def test_short_cover_buy_never_blocked_by_cash_or_sector_cap(self, tmp_env):
+        broker = tmp_env["broker"]
+        gr = tmp_env["guardrails"]
+        db = tmp_env["db"]
+        gr.set_sector_map({"KPITTECH": "IT", "TCS": "IT"})
+        tmp_env["data_client"].get_ltp.side_effect = None
+        tmp_env["data_client"].get_ltp.return_value = {
+            "NSE:KPITTECH": {"last_price": 560.0},
+            "NSE:TCS": {"last_price": 4000.0},
+        }
+        # Open 100-sh IT MIS short + heavy CNC holdings leaving cash right at the buffer floor
+        broker.apply_fill("KPITTECH", "NSE", "SELL", 100, 560.0, "MIS", brokerage=20)
+        broker.apply_fill("TCS", "NSE", "BUY", 85, 4000.0, "CNC", brokerage=0)  # 34% IT
+        db.execute("UPDATE paper_cash SET balance = 210000 WHERE id = 1")  # near 20% buffer
+
+        # Covering KPITTECH short with BUY must NOT be blocked by cash buffer, deployed cap, or IT sector cap
+        res = gr.validate_order({
+            "action": "BUY", "transaction_type": "BUY", "symbol": "KPITTECH",
+            "exchange": "NSE", "product": "MIS", "order_type": "MARKET", "quantity": 100,
+        }, bypass_market_hours=True)
+        assert res.is_valid is True, f"Short cover wrongly blocked: {res.errors}"
+
+    def test_ex_date_warns_only_while_earnings_blocks_and_mis_trail_gap(self, tmp_env):
+        gr = tmp_env["guardrails"]
+        db = tmp_env["db"]
+        broker = tmp_env["broker"]
+        today = date.today().isoformat()
+
+        # Same-day EX_DATE -> warning only, order allowed
+        db.execute(
+            "INSERT INTO upcoming_events (symbol, event_type, event_date, details, source) "
+            "VALUES ('RELIANCE', 'EX_DATE', ?, 'Interim dividend Rs 5', 'test')",
+            (today,),
+        )
+        res_ex = gr.validate_order({
+            "action": "BUY", "transaction_type": "BUY", "symbol": "RELIANCE",
+            "exchange": "NSE", "product": "CNC", "order_type": "LIMIT",
+            "quantity": 20, "price": 2500.0, "stop_loss": 2450.0, "target": 2600.0,
+            "confidence": 0.65,
+        }, bypass_market_hours=True)
+        assert res_ex.is_valid is True, res_ex.errors
+        assert any("EX_DATE" in w for w in res_ex.warnings)
+
+        # MIS position allows 0.5% trail gap (e.g. SL 2486 on LTP 2500 = 0.56% gap)
+        broker.apply_fill("RELIANCE", "NSE", "BUY", 10, 2450.0, "MIS", stop_loss=2420.0, target=2550.0)
+        res_mis_mod = gr.validate_order({
+            "action": "MODIFY", "symbol": "RELIANCE", "exchange": "NSE",
+            "new_stop_loss": 2486.0,
+        })
+        assert res_mis_mod.is_valid is True, res_mis_mod.errors
+
 
 # ─── 3. PLAYBOOK MANAGER ───
 

@@ -16,7 +16,7 @@ Your goal is to improve risk-adjusted trading expectancy over time — weighing 
    - `get_playbook()`
 2. Diagnose concrete, data-backed patterns:
    - **Win/loss attribution**: by product (CNC vs MIS), sector, confidence tier, hold duration, and exit type (SL vs target vs manual pre-SL exit).
-   - **Sizing calibration**: did higher-confidence trades actually receive larger size within the 0.5% risk budget?
+   - **Sizing calibration**: did higher-confidence trades actually receive larger size within the configured per-trade risk budget?
    - **Counterfactuals**: did manual pre-SL exits save money or surrender subsequent rallies? Did declined BULLISH setups outperform?
    - **Deployment & Guardrails**: are any temporary `risk_config.yaml` overrides unnecessarily starving valid trades and ready to revert?
 3. Evolve the strategy autonomously using ONLY schema-validated MCP tools:
