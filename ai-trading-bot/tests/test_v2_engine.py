@@ -851,3 +851,32 @@ class TestTradingMCPServerHTTP:
             assert any(r["id"] == "R99" for r in tb.get_playbook()["active_rules"])
         finally:
             srv.stop()
+
+
+class TestProductAwareTrailingSL:
+    def test_cnc_vs_mis_auto_trailing_thresholds(self):
+        from src.trading.sl_health_check import SLHealthCheck
+
+        cfg = {
+            "trailing_sl": {
+                "enabled": True,
+                "breakeven_at_pct": 0.02,
+                "trail_start_pct": 0.04,
+                "trail_gap_pct": 0.02,
+                "cnc": {"breakeven_at_pct": 0.035, "trail_start_pct": 0.06, "trail_gap_pct": 0.03},
+                "mis": {"breakeven_at_pct": 0.015, "trail_start_pct": 0.025, "trail_gap_pct": 0.012},
+            }
+        }
+        hc = SLHealthCheck(db=None, config=cfg)
+
+        # CNC swing at +2.1% should NOT snap to breakeven (lets winner breathe)
+        assert hc._compute_trailing_sl("BUY", 100.0, 102.1, 96.0, product="CNC") is None
+        # CNC swing at +3.6% snaps to breakeven
+        assert hc._compute_trailing_sl("BUY", 100.0, 103.6, 96.0, product="CNC") == 100.0
+        # CNC swing at +7.0% trails 3.0% behind LTP -> 107 * 0.97 = 103.79
+        assert hc._compute_trailing_sl("BUY", 100.0, 107.0, 100.0, product="CNC") == 103.79
+
+        # MIS intraday long at +1.6% snaps to breakeven
+        assert hc._compute_trailing_sl("BUY", 100.0, 101.6, 99.0, product="MIS") == 100.0
+        # MIS intraday short at +3.0% (entry 100 -> LTP 97) trails 1.2% above LTP -> 97 * 1.012 = 98.16
+        assert hc._compute_trailing_sl("SELL", 100.0, 97.0, 101.0, product="MIS") == 98.16

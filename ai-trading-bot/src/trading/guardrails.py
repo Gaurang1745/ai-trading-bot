@@ -81,7 +81,7 @@ class GuardrailEngine:
         self._max_sl_pct = risk.get("max_sl_pct", 0.05)
         self._min_confidence = risk.get("min_confidence", 0.50)
         self._min_risk_reward = risk.get("min_risk_reward", 1.5)
-        self._max_risk_per_trade_pct = risk.get("max_risk_per_trade_pct", 0.0075)
+        self._max_risk_per_trade_pct = risk.get("max_risk_per_trade_pct", 0.01)
         self._max_ltp_deviation_pct = risk.get("max_ltp_deviation_pct", 0.05)
         self._min_trail_gap_pct = risk.get("min_trail_gap_pct", 0.01)
         self._min_mis_trail_gap_pct = risk.get("min_mis_trail_gap_pct", 0.005)
@@ -611,7 +611,7 @@ class GuardrailEngine:
                             f"BLOCKED: Risk-reward 1:{rr:.2f} below minimum 1:{self._min_risk_reward:g}"
                         )
 
-            # Per-position risk budget: position_pct * sl_pct <= max_risk_per_trade_pct (0.5%)
+            # Per-position risk budget: position_pct * sl_pct <= max_risk_per_trade_pct (e.g. 1.0%)
             if portfolio_value > 0 and position_value > 0 and sl_pct > 0:
                 pos_pct = position_value / portfolio_value
                 risk_budget_pct = pos_pct * sl_pct

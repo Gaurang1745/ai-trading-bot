@@ -37,6 +37,20 @@ class SLHealthCheck:
         self._breakeven_at_pct = trailing.get("breakeven_at_pct", 0.02)  # 2%
         self._trail_start_pct = trailing.get("trail_start_pct", 0.04)    # 4%
         self._trail_gap_pct = trailing.get("trail_gap_pct", 0.02)        # 2%
+        cnc_cfg = trailing.get("cnc") or {}
+        mis_cfg = trailing.get("mis") or {}
+        self._product_trailing = {
+            "CNC": (
+                float(cnc_cfg.get("breakeven_at_pct", self._breakeven_at_pct)),
+                float(cnc_cfg.get("trail_start_pct", self._trail_start_pct)),
+                float(cnc_cfg.get("trail_gap_pct", self._trail_gap_pct)),
+            ),
+            "MIS": (
+                float(mis_cfg.get("breakeven_at_pct", self._breakeven_at_pct)),
+                float(mis_cfg.get("trail_start_pct", self._trail_start_pct)),
+                float(mis_cfg.get("trail_gap_pct", self._trail_gap_pct)),
+            ),
+        }
 
     def check(self) -> list[dict]:
         """Run the health check. Called every 5 minutes. Returns triggered SL/target events."""
@@ -74,7 +88,7 @@ class SLHealthCheck:
             if ltp <= 0:
                 continue
 
-            new_sl = self._compute_trailing_sl(side, entry, ltp, current_sl)
+            new_sl = self._compute_trailing_sl(side, entry, ltp, current_sl, product="MIS")
             if new_sl is not None and new_sl != current_sl:
                 self.paper_broker.modify_sl_target(
                     symbol=symbol, exchange=exchange,
@@ -113,7 +127,7 @@ class SLHealthCheck:
                 if trade:
                     current_sl = trade["stop_loss"] or 0
 
-            new_sl = self._compute_trailing_sl("BUY", entry, ltp, current_sl)
+            new_sl = self._compute_trailing_sl("BUY", entry, ltp, current_sl, product="CNC")
             if new_sl is not None and new_sl != current_sl:
                 self.paper_broker.modify_sl_target(
                     symbol=symbol, exchange=exchange,
@@ -122,21 +136,27 @@ class SLHealthCheck:
                 )
 
     def _compute_trailing_sl(
-        self, side: str, entry: float, ltp: float, current_sl: float
+        self, side: str, entry: float, ltp: float, current_sl: float, product: str = "CNC"
     ) -> float | None:
         """
         Return the new SL value if it should be raised (long) or lowered (short).
         Never returns a value that would loosen the existing SL.
+        Uses product-specific (CNC vs MIS) thresholds when configured.
         """
         if entry <= 0 or ltp <= 0:
             return None
 
+        be_pct, trail_start_pct, trail_gap_pct = self._product_trailing.get(
+            (product or "CNC").upper(),
+            (self._breakeven_at_pct, self._trail_start_pct, self._trail_gap_pct),
+        )
+
         if side == "BUY":
             gain_pct = (ltp - entry) / entry
             candidate = None
-            if gain_pct >= self._trail_start_pct:
-                candidate = round(ltp * (1 - self._trail_gap_pct), 2)
-            elif gain_pct >= self._breakeven_at_pct:
+            if gain_pct >= trail_start_pct:
+                candidate = round(ltp * (1 - trail_gap_pct), 2)
+            elif gain_pct >= be_pct:
                 candidate = round(entry, 2)
             if candidate is None:
                 return None
@@ -146,9 +166,9 @@ class SLHealthCheck:
         # Short (MIS SELL)
         gain_pct = (entry - ltp) / entry
         candidate = None
-        if gain_pct >= self._trail_start_pct:
-            candidate = round(ltp * (1 + self._trail_gap_pct), 2)
-        elif gain_pct >= self._breakeven_at_pct:
+        if gain_pct >= trail_start_pct:
+            candidate = round(ltp * (1 + trail_gap_pct), 2)
+        elif gain_pct >= be_pct:
             candidate = round(entry, 2)
         if candidate is None:
             return None

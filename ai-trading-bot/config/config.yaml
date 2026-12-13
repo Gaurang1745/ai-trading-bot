@@ -13,7 +13,7 @@ trading:
   max_sector_pct: 0.35              # Max 35% of portfolio in one sector
   max_deployed_pct: 0.90
   min_cash_buffer_pct: 0.10
-  max_cnc_hold_days: 15
+  max_cnc_hold_days: 30
   unwind_phase_days: 5
   min_stock_price: 10
   min_daily_volume_cr: 1.0
@@ -24,9 +24,20 @@ trading:
 
 trailing_sl:
   enabled: true
+  # Fallback defaults (used if cnc/mis sub-blocks are omitted)
   breakeven_at_pct: 0.02       # Move SL to entry when unrealized gain >= 2%
   trail_start_pct: 0.04        # Start trailing when gain >= 4%
   trail_gap_pct: 0.02          # Trail SL 2% below LTP (above LTP for shorts)
+  # CNC multi-day swings need room to breathe through normal 2% intraday pullbacks
+  cnc:
+    breakeven_at_pct: 0.035    # Auto-breakeven at +3.5% gain
+    trail_start_pct: 0.06      # Auto-trail starts at +6.0% gain
+    trail_gap_pct: 0.03        # Trail 3.0% behind LTP
+  # MIS intraday moves revert faster; lock profit tighter before 15:00 square-off
+  mis:
+    breakeven_at_pct: 0.015    # Auto-breakeven at +1.5% gain
+    trail_start_pct: 0.025     # Auto-trail starts at +2.5% gain
+    trail_gap_pct: 0.012       # Trail 1.2% behind LTP
 
 risk:
   daily_loss_limit_pct: 0.075
@@ -35,7 +46,7 @@ risk:
   max_sl_pct: 0.06
   min_confidence: 0.50
   min_risk_reward: 1.5
-  max_risk_per_trade_pct: 0.0075    # 0.75% portfolio risk budget per trade (size_pct * sl_pct)
+  max_risk_per_trade_pct: 0.01      # 1.0% portfolio risk budget per trade (20% size x 5% SL)
   max_ltp_deviation_pct: 0.05       # Block LIMIT orders >5% away from live LTP
   min_trail_gap_pct: 0.01           # 1.0% minimum gap between trailed SL and LTP (CNC)
   min_mis_trail_gap_pct: 0.005      # 0.5% minimum gap between trailed SL and LTP (MIS intraday)
