@@ -174,14 +174,42 @@ class PortfolioStateManager:
             logger.error(f"Failed to get paper P&L: {e}")
             return {"realized": 0, "unrealized": 0}
 
-    def total_value(self) -> float:
-        """Returns total portfolio value (cash + holdings value)."""
-        cash = self.get_available_cash()
-        holdings_value = sum(
-            h.get("last_price", 0) * h.get("quantity", 0)
-            for h in self.get_holdings()
+    @staticmethod
+    def _compute_total_value(
+        available_cash: float,
+        reserved_cash: float,
+        holdings: list[dict],
+        positions: list[dict],
+    ) -> float:
+        """
+        Net portfolio equity:
+          raw_cash (available + reserved)
+          + CNC holdings market value
+          + open MIS long market value
+          - open MIS short buy-back liability (short entry proceeds sit in cash)
+        """
+        holdings_val = sum(
+            (h.get("last_price") or h.get("avg_price") or 0) * h.get("quantity", 0)
+            for h in holdings
         )
-        return cash + holdings_value
+        mis_net_val = 0.0
+        for p in positions:
+            px = p.get("ltp") or p.get("entry") or 0
+            qty = abs(p.get("quantity", 0))
+            if str(p.get("side", "BUY")).upper() == "SELL":
+                mis_net_val -= px * qty
+            else:
+                mis_net_val += px * qty
+        return round(available_cash + reserved_cash + holdings_val + mis_net_val, 2)
+
+    def total_value(self) -> float:
+        """Returns total mark-to-market portfolio equity (cash + CNC + net MIS)."""
+        return self._compute_total_value(
+            self.get_available_cash(),
+            self.get_reserved_cash(),
+            self.get_holdings(),
+            self.get_positions(),
+        )
 
     def trades_today_count(self) -> int:
         """Returns number of trades placed today."""
@@ -213,13 +241,14 @@ class PortfolioStateManager:
         holdings = self.get_holdings()
         positions = self.get_positions()
         cash = self.get_available_cash()
+        reserved = self.get_reserved_cash()
         daily_pnl = self.get_daily_pnl()
-        total = self.total_value()
+        total = self._compute_total_value(cash, reserved, holdings, positions)
 
         return {
             "total_value": total,
             "cash": cash,
-            "reserved_cash": self.get_reserved_cash(),
+            "reserved_cash": reserved,
             "daily_pnl": daily_pnl,
             "holdings": holdings,
             "mis_positions": positions,

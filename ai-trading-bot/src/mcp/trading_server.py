@@ -661,13 +661,14 @@ class TradingToolbox:
         self._refresh_single_ltp(sym, exch)
 
         act = (action or "").upper().strip()
-        tx = "BUY" if act == "BUY" else ("SELL" if act in ("SELL", "EXIT") else act)
+        prod = (product or "CNC").upper().strip()
+        tx = self._resolve_tx_type(act, sym, prod)
         order = {
             "action": act,
             "transaction_type": tx,
             "symbol": sym,
             "exchange": exch,
-            "product": (product or "CNC").upper().strip(),
+            "product": prod,
             "order_type": (order_type or "LIMIT").upper().strip(),
             "quantity": int(quantity or 0),
             "price": float(price or 0),
@@ -678,6 +679,20 @@ class TradingToolbox:
             "override_cooldown_catalyst": override_cooldown_catalyst,
         }
         return self.guardrails.dry_run_order(order)
+
+    def _resolve_tx_type(self, act: str, symbol: str, product: str) -> str:
+        """Resolve BUY/SELL/EXIT into broker transaction_type (EXIT on MIS short -> BUY)."""
+        if act in ("BUY", "SELL"):
+            return act
+        if act == "EXIT":
+            if self.portfolio_state and (product == "MIS" or (self.portfolio_state.get_holdings_qty(symbol) or 0) <= 0):
+                for p in (self.portfolio_state.get_positions() or []):
+                    if (p.get("symbol") or "").upper() == symbol.upper():
+                        if str(p.get("side", "")).upper() == "SELL":
+                            return "BUY"
+                        break
+            return "SELL"
+        return act
 
     def place_order(
         self,
@@ -721,13 +736,15 @@ class TradingToolbox:
                 }
 
         self._refresh_single_ltp(sym, exch)
-        tx = "BUY" if act == "BUY" else "SELL"
+        prod = (product or "CNC").upper().strip()
+        tx = self._resolve_tx_type(act, sym, prod)
+        was_closing = self.guardrails._is_closing_order(sym, prod, tx, act)
         order = {
             "action": act,
             "transaction_type": tx,
             "symbol": sym,
             "exchange": exch,
-            "product": (product or "CNC").upper().strip(),
+            "product": prod,
             "order_type": (order_type or "LIMIT").upper().strip(),
             "quantity": int(quantity or 0),
             "price": float(price or 0),
@@ -762,9 +779,9 @@ class TradingToolbox:
 
         exec_result = self.execution_engine.execute_order(validation.order, self.session_id)
 
-        # Auto-maintain structured thesis journal
+        # Auto-maintain structured thesis journal (only create on opening entries, never clobber on cover/exit)
         status = exec_result.get("status", "")
-        if act == "BUY" and status in ("COMPLETE", "OPEN"):
+        if not was_closing and tx == "BUY" and status in ("COMPLETE", "OPEN"):
             self.update_thesis(
                 symbol=sym,
                 entry_thesis=thesis or reasoning or f"BUY {sym} @ {exec_result.get('fill_price') or price}",
@@ -774,17 +791,15 @@ class TradingToolbox:
                 confidence=order["confidence"],
                 max_hold_days=order["max_hold_days"],
             )
-        elif act in ("SELL", "EXIT") and status == "COMPLETE":
-            # If this opened a short MIS position, create thesis; if it closed, PaperBroker already closed thesis
-            if order["product"] == "MIS" and not self.guardrails._is_closing_order(sym, "MIS", "SELL", act):
-                self.update_thesis(
-                    symbol=sym,
-                    entry_thesis=thesis or reasoning or f"SHORT {sym}",
-                    invalidation_trigger=invalidation_trigger or f"SL {validation.order.get('stop_loss')}",
-                    product="MIS",
-                    side="SELL",
-                    confidence=order["confidence"],
-                )
+        elif not was_closing and tx == "SELL" and order["product"] == "MIS" and status == "COMPLETE":
+            self.update_thesis(
+                symbol=sym,
+                entry_thesis=thesis or reasoning or f"SHORT {sym}",
+                invalidation_trigger=invalidation_trigger or f"SL {validation.order.get('stop_loss')}",
+                product="MIS",
+                side="SELL",
+                confidence=order["confidence"],
+            )
 
         return {
             "executed": status in ("COMPLETE", "OPEN", "TRIGGER PENDING"),
@@ -1282,6 +1297,20 @@ def build_mcp_server(toolbox: TradingToolbox) -> MCPServer:
         )
 
     @mcp.tool()
+    def _resolve_tx_type(self, act: str, symbol: str, product: str) -> str:
+        """Resolve BUY/SELL/EXIT into broker transaction_type (EXIT on MIS short -> BUY)."""
+        if act in ("BUY", "SELL"):
+            return act
+        if act == "EXIT":
+            if self.portfolio_state and (product == "MIS" or (self.portfolio_state.get_holdings_qty(symbol) or 0) <= 0):
+                for p in (self.portfolio_state.get_positions() or []):
+                    if (p.get("symbol") or "").upper() == symbol.upper():
+                        if str(p.get("side", "")).upper() == "SELL":
+                            return "BUY"
+                        break
+            return "SELL"
+        return act
+
     def place_order(
         action: str,
         symbol: str,

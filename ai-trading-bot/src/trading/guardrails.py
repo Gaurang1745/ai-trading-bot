@@ -412,8 +412,16 @@ class GuardrailEngine:
 
         tx_type = order.get("transaction_type", order.get("action", "")).upper()
         if tx_type == "EXIT":
-            tx_type = "SELL"
-            order["transaction_type"] = "SELL"
+            # Resolve EXIT side from existing position: covering an open MIS short requires BUY!
+            resolved_tx = "SELL"
+            if product == "MIS" or (self.portfolio.get_holdings_qty(symbol) or 0) <= 0:
+                for p in (self.portfolio.get_positions() or []):
+                    if (p.get("symbol") or "").upper() == symbol.upper():
+                        if str(p.get("side", "")).upper() == "SELL":
+                            resolved_tx = "BUY"
+                        break
+            tx_type = resolved_tx
+            order["transaction_type"] = resolved_tx
 
         order_type = order.get("order_type", "LIMIT").upper()
         price = float(order.get("price") or 0)

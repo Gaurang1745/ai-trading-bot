@@ -271,21 +271,55 @@ class PaperBroker:
 
         if row:
             old_qty = row["quantity"]
+            old_entry = float(row["entry_price"] or 0)
             new_qty = old_qty + signed_qty
             if new_qty == 0:
-                pnl = (fill_price - row["entry_price"]) * old_qty
+                pnl = round((fill_price - old_entry) * old_qty, 2)
                 self.db.execute(
                     "DELETE FROM paper_positions WHERE symbol = ? AND product = 'MIS'",
                     (symbol,),
                 )
                 self.record_trade_pnl(symbol, pnl)
+                self._close_active_thesis(symbol, f"MIS flat @ {fill_price:.2f}")
                 return pnl
-            else:
+            elif (old_qty > 0 and signed_qty > 0) or (old_qty < 0 and signed_qty < 0):
+                # Adding to same side -> weighted-average entry price
+                new_entry = round(
+                    (old_entry * abs(old_qty) + fill_price * abs(signed_qty)) / abs(new_qty),
+                    2,
+                )
+                self.db.execute(
+                    "UPDATE paper_positions SET quantity = ?, entry_price = ? "
+                    "WHERE symbol = ? AND product = 'MIS'",
+                    (new_qty, new_entry, symbol),
+                )
+            elif (old_qty > 0 and new_qty > 0) or (old_qty < 0 and new_qty < 0):
+                # Partial close on opposite side -> realize P&L on closed qty
+                closed_qty = abs(signed_qty)
+                pnl = round(
+                    (fill_price - old_entry) * closed_qty
+                    if old_qty > 0
+                    else (old_entry - fill_price) * closed_qty,
+                    2,
+                )
                 self.db.execute(
                     "UPDATE paper_positions SET quantity = ? "
                     "WHERE symbol = ? AND product = 'MIS'",
                     (new_qty, symbol),
                 )
+                self.record_trade_pnl(symbol, pnl)
+                return pnl
+            else:
+                # Reversed across zero -> realize P&L on old_qty, reset entry & side
+                pnl = round((fill_price - old_entry) * old_qty, 2)
+                new_side = "BUY" if new_qty > 0 else "SELL"
+                self.db.execute(
+                    "UPDATE paper_positions SET quantity = ?, entry_price = ?, side = ? "
+                    "WHERE symbol = ? AND product = 'MIS'",
+                    (new_qty, fill_price, new_side, symbol),
+                )
+                self.record_trade_pnl(symbol, pnl)
+                return pnl
         else:
             side = "BUY" if tx_type == "BUY" else "SELL"
             self.db.execute(
@@ -325,10 +359,16 @@ class PaperBroker:
                 (symbol,),
             )
 
-            # Return exit proceeds minus brokerage
+            # Settle cash properly by side:
+            # - Long close (SELL): credit exit proceeds minus brokerage
+            # - Short close (BUY to cover): debit cover cost plus brokerage
+            if qty > 0:
+                cash_delta = exit_price * abs(qty) - MIS_BROKERAGE
+            else:
+                cash_delta = -(exit_price * abs(qty) + MIS_BROKERAGE)
             self.db.execute(
                 "UPDATE paper_cash SET balance = balance + ? WHERE id = 1",
-                (exit_price * abs(qty) - MIS_BROKERAGE,),
+                (cash_delta,),
             )
 
             self.record_trade_pnl(symbol, pnl)

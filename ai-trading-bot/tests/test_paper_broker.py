@@ -200,19 +200,41 @@ class TestClosePosition:
         assert final_cash == expected
 
     def test_close_short_position(self, broker, db):
-        db.execute(
-            "INSERT INTO paper_positions "
-            "(symbol, exchange, product, quantity, entry_price, side, entry_timestamp) "
-            "VALUES (?, ?, 'MIS', ?, ?, ?, ?)",
-            ("RELIANCE", "NSE", -5, 2500.0, "SELL", "2026-03-01 10:00:00"),
-        )
+        # Full short round-trip: open short via apply_fill, then SL close via close_position
+        initial_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
+        broker.apply_fill("RELIANCE", "NSE", "SELL", 5, 2500.0, "MIS", brokerage=20)
+        # Cash increased by short sale proceeds minus entry brokerage
+        mid_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
+        assert mid_cash == initial_cash + (2500.0 * 5 - 20)
 
+        # Target hit (short) at 2400 -> must DEBIT buy-to-cover cost + brokerage (net +500 - 40 brokerage)
         broker.close_position("RELIANCE", 2400.0, "Target hit (short)")
 
         row = db.fetchone(
             "SELECT * FROM paper_positions WHERE symbol = 'RELIANCE'"
         )
         assert row is None
+        final_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
+        assert final_cash == initial_cash + 500.0 - 40.0
+
+    def test_close_short_position_at_loss_debits_cash(self, broker, db):
+        # JSWINFRA regression: short SL loss must reduce cash, never create phantom cash
+        initial_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
+        broker.apply_fill("JSWINFRA", "NSE", "SELL", 180, 321.29, "MIS", brokerage=20)
+        broker.close_position("JSWINFRA", 329.90, "SL triggered (short)")
+        final_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
+        expected_pnl = (321.29 - 329.90) * 180  # -1549.80
+        assert round(final_cash - initial_cash, 2) == round(expected_pnl - 40.0, 2)
+
+    def test_update_positions_weighted_avg_on_short_scale_in(self, broker, db):
+        # KPITTECH regression: scaling into a short must weighted-average entry_price
+        broker.update_positions("KPITTECH", "NSE", "SELL", 100, 562.92)
+        broker.update_positions("KPITTECH", "NSE", "SELL", 100, 558.62)
+        row = db.fetchone("SELECT * FROM paper_positions WHERE symbol = 'KPITTECH'")
+        assert row["quantity"] == -200
+        assert row["entry_price"] == 560.77
+        pnl = broker.update_positions("KPITTECH", "NSE", "BUY", 200, 560.13)
+        assert pnl == 128.0  # (560.77 - 560.13) * 200, NOT +558!
 
 
 class TestUpdateCash:

@@ -374,6 +374,52 @@ class TestGuardrailsV2:
         assert dr["metrics"]["rr_ratio"] == 2.0
         assert dr["metrics"]["risk_budget_pct"] == 0.1
 
+    def test_exit_action_covers_mis_short_and_portfolio_values_mis(self, tmp_env):
+        from src.mcp.trading_server import TradingToolbox
+        from src.trading.execution_engine import ExecutionEngine
+
+        broker = tmp_env["broker"]
+        ps = tmp_env["portfolio"]
+        gr = tmp_env["guardrails"]
+        db = tmp_env["db"]
+        tmp_env["data_client"].get_ltp.side_effect = None
+        tmp_env["data_client"].get_ltp.return_value = {"NSE:KPITTECH": {"last_price": 560.0}}
+
+        # Open a 100-share MIS short via apply_fill
+        broker.apply_fill("KPITTECH", "NSE", "SELL", 100, 562.0, "MIS", brokerage=20, stop_loss=574.0, target=540.0)
+        # Equity must reflect short liability: 10L + (56200 - 20) - 56000 = 10,00,180
+        assert ps.total_value() == 1000180.0
+
+        # Resolve EXIT via TradingToolbox -> must map to BUY (buy-to-cover) and close position cleanly!
+        tb = TradingToolbox(
+            config=tmp_env["config"],
+            db=db,
+            portfolio_state=ps,
+            guardrails=gr,
+            execution_engine=tmp_env["execution"],
+            paper_broker=broker,
+            playbook_manager=tmp_env["playbook"],
+            data_client=tmp_env["data_client"],
+            project_root=BOT_ROOT,
+        )
+        assert tb._resolve_tx_type("EXIT", "KPITTECH", "MIS") == "BUY"
+        # Mock clock to 14:38 IST (after 14:30 no_new_mis_after -> proves closing BUY isn't blocked!)
+        from unittest.mock import patch as _patch
+        from datetime import datetime as _dt
+        with _patch("src.trading.guardrails.datetime") as mock_dt:
+            mock_dt.now.return_value = _dt(2026, 12, 11, 14, 38, 0)
+            mock_dt.strptime = _dt.strptime
+            # Dry run EXIT must validate cleanly as a closing BUY
+            dr = tb.simulate_order(action="EXIT", symbol="KPITTECH", quantity=100, product="MIS", order_type="MARKET")
+            assert dr["is_valid"] is True
+            # Execute EXIT -> flattens short to 0 (no doubling to -200!)
+            res = tb.place_order(action="EXIT", symbol="KPITTECH", quantity=100, product="MIS", order_type="MARKET", reasoning="Pre-15:00 square-off")
+            assert res["executed"] is True
+        assert db.fetchone("SELECT * FROM paper_positions WHERE symbol = 'KPITTECH'") is None
+        # Final cash = 10,00,000 + (562 - 560)*100 - 40 brokerage = 10,00,160 (approx fill_price with slippage)
+        final_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
+        assert 999500.0 < final_cash < 1000500.0
+
 
 # ─── 3. PLAYBOOK MANAGER ───
 
