@@ -46,6 +46,7 @@ ROLE_DENY_MCP_TOOLS: dict[str, list[str]] = {
         "mcp_trading-mcp_place_order",
         "mcp_trading-mcp_modify_position",
         "mcp_trading-mcp_cancel_order",
+        "mcp_trading-mcp_update_thesis",
         "mcp_trading-mcp_update_playbook",
         "mcp_trading-mcp_update_risk_overrides",
     ],
@@ -53,10 +54,13 @@ ROLE_DENY_MCP_TOOLS: dict[str, list[str]] = {
         "mcp_trading-mcp_place_order",
         "mcp_trading-mcp_modify_position",
         "mcp_trading-mcp_cancel_order",
+        "mcp_trading-mcp_update_thesis",
+        "mcp_trading-mcp_save_premarket_brief",
         "mcp_trading-mcp_update_playbook",
         "mcp_trading-mcp_update_risk_overrides",
     ],
     "portfolio-manager": [
+        "mcp_trading-mcp_save_premarket_brief",
         "mcp_trading-mcp_update_playbook",
         "mcp_trading-mcp_update_risk_overrides",
     ],
@@ -64,12 +68,16 @@ ROLE_DENY_MCP_TOOLS: dict[str, list[str]] = {
         "mcp_trading-mcp_place_order",
         "mcp_trading-mcp_modify_position",
         "mcp_trading-mcp_cancel_order",
+        "mcp_trading-mcp_update_thesis",
+        "mcp_trading-mcp_save_premarket_brief",
         "mcp_trading-mcp_update_playbook",
     ],
     "strategy-reviewer": [
         "mcp_trading-mcp_place_order",
         "mcp_trading-mcp_modify_position",
         "mcp_trading-mcp_cancel_order",
+        "mcp_trading-mcp_update_thesis",
+        "mcp_trading-mcp_save_premarket_brief",
     ],
 }
 

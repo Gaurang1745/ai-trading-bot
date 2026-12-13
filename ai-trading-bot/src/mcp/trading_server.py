@@ -1297,20 +1297,6 @@ def build_mcp_server(toolbox: TradingToolbox) -> MCPServer:
         )
 
     @mcp.tool()
-    def _resolve_tx_type(self, act: str, symbol: str, product: str) -> str:
-        """Resolve BUY/SELL/EXIT into broker transaction_type (EXIT on MIS short -> BUY)."""
-        if act in ("BUY", "SELL"):
-            return act
-        if act == "EXIT":
-            if self.portfolio_state and (product == "MIS" or (self.portfolio_state.get_holdings_qty(symbol) or 0) <= 0):
-                for p in (self.portfolio_state.get_positions() or []):
-                    if (p.get("symbol") or "").upper() == symbol.upper():
-                        if str(p.get("side", "")).upper() == "SELL":
-                            return "BUY"
-                        break
-            return "SELL"
-        return act
-
     def place_order(
         action: str,
         symbol: str,

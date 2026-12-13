@@ -737,6 +737,30 @@ class TestTradingMCPServerHTTP:
                 urllib.request.urlopen(req)
             assert exc.value.code == 401
 
+            # Verify tools/list exposes all 21 public trading tools (incl. place_order) and zero private '_' tools
+            list_req = urllib.request.Request(
+                srv.url,
+                data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "Authorization": f"Bearer {srv.auth_token}",
+                },
+            )
+            with urllib.request.urlopen(list_req) as resp:
+                list_payload = json.loads(resp.read().decode())
+            tool_names = {t["name"] for t in list_payload["result"]["tools"]}
+            assert len(tool_names) == 21
+            assert not any(n.startswith("_") for n in tool_names)
+            for required_tool in (
+                "get_market_overview", "scan_universe", "get_stock_pack", "resolve_symbol",
+                "get_news_headlines", "get_portfolio_state", "get_thesis_journal", "update_thesis",
+                "get_trade_history", "get_research_cache", "save_research_note", "save_premarket_brief",
+                "get_playbook", "simulate_order", "place_order", "modify_position", "cancel_order",
+                "get_session_analytics", "get_counterfactuals", "update_playbook", "update_risk_overrides",
+            ):
+                assert required_tool in tool_names, f"Missing MCP tool: {required_tool}"
+
             # Call resolve_symbol over live Streamable HTTP MCP
             call_body = json.dumps({
                 "jsonrpc": "2.0",
