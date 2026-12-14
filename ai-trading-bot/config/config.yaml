@@ -9,10 +9,14 @@ trading:
   mode: "PAPER"
   exchanges: ["NSE", "BSE"]
   products: ["CNC", "MIS"]
-  max_position_pct: 0.20
+  max_position_pct: 0.20            # Max 20% single CNC position (overnight gap risk)
+  max_mis_position_pct: 0.30        # Max 30% single MIS intraday notional (5x margin = 6% cash)
+  max_mis_gross_pct: 0.60           # Max 60% concurrent open MIS gross notional
+  mis_leverage: 5.0                 # SEBI/Dhan 5x intraday equity MIS leverage (20% cash margin)
   max_sector_pct: 0.35              # Max 35% of portfolio in one sector
-  max_deployed_pct: 0.90
-  min_cash_buffer_pct: 0.10
+  max_deployed_pct: 0.90            # Max 90% gross CNC deployment
+  min_cash_buffer_pct: 0.10         # Min 10% cash buffer for CNC entries
+  min_mis_cash_buffer_pct: 0.02     # MIS intraday margin may draw down to 2% cash floor (auto-released by 15:00)
   max_cnc_hold_days: 30
   unwind_phase_days: 5
   min_stock_price: 10

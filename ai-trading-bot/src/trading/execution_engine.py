@@ -84,17 +84,20 @@ class ExecutionEngine:
         return result
 
     def _log_trade_to_db(self, order: dict, result: dict, session_id: str):
-        """Log trade to the main trades table."""
+        """Log trade to the main trades table (attaching realized P&L on closing fills)."""
         try:
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            status = result.get("status", "")
+            fill_ts = now_str if status == "COMPLETE" else None
             self.db.execute(
                 """INSERT INTO trades
                    (timestamp, symbol, exchange, transaction_type, quantity, price,
                     product, order_type, stop_loss, target, confidence, timeframe,
                     max_hold_days, reasoning, order_id, status, fill_price,
-                    mode, claude_session_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    fill_timestamp, mode, claude_session_id, pnl)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    now_str,
                     order.get("symbol", ""),
                     order.get("exchange", "NSE"),
                     order.get("transaction_type", order.get("action", "")),
@@ -109,10 +112,12 @@ class ExecutionEngine:
                     order.get("max_hold_days"),
                     order.get("reasoning", "")[:500],
                     result.get("order_id", ""),
-                    result.get("status", ""),
+                    status,
                     result.get("fill_price"),
+                    fill_ts,
                     "PAPER",
                     session_id,
+                    result.get("realized_pnl"),
                 ),
             )
         except Exception as e:

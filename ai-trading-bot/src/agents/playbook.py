@@ -31,6 +31,8 @@ ALLOWED_RISK_OVERRIDES = {
 }
 ALLOWED_TRADING_OVERRIDES = {
     "max_position_pct",
+    "max_mis_position_pct",
+    "max_mis_gross_pct",
     "max_sector_pct",
     "max_deployed_pct",
     "min_cash_buffer_pct",

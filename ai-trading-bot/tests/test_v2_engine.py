@@ -110,7 +110,7 @@ def tmp_env():
     )
     guardrails.set_sector_map({"RELIANCE": "Energy", "TCS": "IT", "MCX": "Financials"})
 
-    broker = PaperBroker(db=db, data_client=data_client)
+    broker = PaperBroker(db=db, data_client=data_client, config=config)
     execution = ExecutionEngine(db=db, config=config, paper_broker=broker)
     pb_mgr = PlaybookManager(playbook_path=playbook_path, risk_config_path=risk_cfg_path)
 
@@ -419,6 +419,108 @@ class TestGuardrailsV2:
         # Final cash = 10,00,000 + (562 - 560)*100 - 40 brokerage = 10,00,160 (approx fill_price with slippage)
         final_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
         assert 999500.0 < final_cash < 1000500.0
+        # Deduplication check: covering via place_order writes ONE BUY row with pnl (no synthetic CLOSE qty=0 row)
+        kp_trades = db.fetchall("SELECT * FROM trades WHERE symbol = 'KPITTECH'")
+        assert len(kp_trades) == 1
+        assert kp_trades[0]["transaction_type"] == "BUY"
+        assert kp_trades[0]["quantity"] == 100
+        assert kp_trades[0]["pnl"] is not None
+
+    def test_mis_short_never_inflates_cash_and_cnc_gross_cap_enforced(self, tmp_env):
+        # Day-2 PNB + SUNPHARMA regression: MIS short must block 20% margin (never credit short proceeds to cash),
+        # and gross CNC deployment must never breach max_deployed_pct even while MIS positions are open.
+        broker = tmp_env["broker"]
+        ps = tmp_env["portfolio"]
+        gr = tmp_env["guardrails"]
+        db = tmp_env["db"]
+        gr._max_deployed_pct = 0.90
+        gr._min_cash_buffer_pct = 0.10
+        gr._max_risk_per_trade_pct = 0.01
+        gr.set_sector_map({"TCS": "IT", "PNB": "PSU_Bank", "SUNPHARMA": "Pharma"})
+        tmp_env["data_client"].get_ltp.side_effect = None
+        tmp_env["data_client"].get_ltp.return_value = {
+            "NSE:TCS": {"last_price": 4000.0},
+            "NSE:PNB": {"last_price": 144.43},
+            "NSE:SUNPHARMA": {"last_price": 1982.0},
+        }
+        ps._last_quotes["NSE:TCS"] = {"last_price": 4000.0}
+        ps._last_quotes["NSE:PNB"] = {"last_price": 144.43}
+        ps._last_quotes["NSE:SUNPHARMA"] = {"last_price": 1982.0}
+
+        # Start with 88.5% CNC deployed (221.25 -> 221 sh TCS @ 4000 = 8,84,000), cash = 1,16,000
+        broker.apply_fill("TCS", "NSE", "BUY", 221, 4000.0, "CNC", brokerage=0)
+        assert round(ps.get_available_cash(), 2) == 116000.0
+
+        # Open 650-sh PNB MIS short @ 144.43 (notional 93,879.50 -> 5x margin = 18,775.90 + 20 brok)
+        broker.apply_fill("PNB", "NSE", "SELL", 650, 144.43, "MIS", brokerage=20)
+        cash_after_short = ps.get_available_cash()
+        assert cash_after_short < 116000.0  # margin blocked, NOT inflated to 2,09,859!
+        assert round(cash_after_short, 2) == round(116000.0 - (93879.50 / 5.0) - 20.0, 2)
+        assert round(ps.total_value(), 2) == 999980.0  # exact equity = 10L - 20 brokerage
+
+        # Trying to buy 52 SUNPHARMA CNC (1,03,064) must be BLOCKED by both cash buffer and 90% gross CNC cap!
+        res = gr.validate_order({
+            "action": "BUY", "transaction_type": "BUY", "symbol": "SUNPHARMA",
+            "exchange": "NSE", "product": "CNC", "order_type": "MARKET",
+            "quantity": 52, "stop_loss": 1925.0, "target": 2115.0, "confidence": 0.73,
+        }, bypass_market_hours=True)
+        assert res.is_valid is False
+        assert any("cash buffer" in e.lower() for e in res.errors)
+        assert any("gross cnc deployment" in e.lower() for e in res.errors)
+
+    def test_mis_5x_leverage_allows_sized_intraday_while_capping_risk_and_gross(self, tmp_env):
+        broker = tmp_env["broker"]
+        ps = tmp_env["portfolio"]
+        gr = tmp_env["guardrails"]
+        gr._max_deployed_pct = 0.90
+        gr._min_cash_buffer_pct = 0.10
+        gr._max_risk_per_trade_pct = 0.01
+        gr._mis_leverage = 5.0
+        gr._max_mis_position_pct = 0.30
+        gr._max_mis_gross_pct = 0.60
+        gr._min_mis_cash_buffer_pct = 0.02
+        gr.set_sector_map({"TCS": "IT", "RELIANCE": "Energy"})
+        tmp_env["data_client"].get_ltp.side_effect = None
+        tmp_env["data_client"].get_ltp.return_value = {
+            "NSE:TCS": {"last_price": 4000.0},
+            "NSE:RELIANCE": {"last_price": 2500.0},
+        }
+        ps._last_quotes["NSE:TCS"] = {"last_price": 4000.0}
+        ps._last_quotes["NSE:RELIANCE"] = {"last_price": 2500.0}
+
+        # Deploy 90% in CNC (9,00,000), leaving exact 10% (1,00,000) cash buffer
+        broker.apply_fill("TCS", "NSE", "BUY", 225, 4000.0, "CNC", brokerage=0)
+        assert ps.get_available_cash() == 100000.0
+
+        # A 25% MIS intraday breakout (100 sh RELIANCE @ 2500 = 2.5L notional) needs only 50k (5x) margin
+        # and with 1.0% SL (2475) risks only 0.25% equity -> MUST PASS!
+        dr = gr.dry_run_order({
+            "action": "BUY", "transaction_type": "BUY", "symbol": "RELIANCE",
+            "exchange": "NSE", "product": "MIS", "order_type": "LIMIT",
+            "quantity": 100, "price": 2500.0, "stop_loss": 2475.0, "target": 2560.0, "confidence": 0.72,
+        }, bypass_market_hours=True)
+        assert dr["is_valid"] is True, f"5x MIS order wrongly blocked: {dr['errors']}"
+        assert dr["metrics"]["mis_leverage"] == 5.0
+        assert dr["metrics"]["margin_required"] == 50000.0
+        assert dr["metrics"]["cash_after"] == 50000.0
+
+        # Same 25% MIS notional with a sloppy 5% SL -> 1.25% equity risk > 1.0% cap -> MUST BLOCK!
+        res_wide = gr.validate_order({
+            "action": "BUY", "transaction_type": "BUY", "symbol": "RELIANCE",
+            "exchange": "NSE", "product": "MIS", "order_type": "LIMIT",
+            "quantity": 100, "price": 2500.0, "stop_loss": 2375.0, "target": 2750.0, "confidence": 0.72,
+        }, bypass_market_hours=True)
+        assert res_wide.is_valid is False
+        assert any("risk budget" in e.lower() for e in res_wide.errors)
+
+        # Single MIS trade > 30% notional (140 sh = 3.5L) -> MUST BLOCK!
+        res_big = gr.validate_order({
+            "action": "BUY", "transaction_type": "BUY", "symbol": "RELIANCE",
+            "exchange": "NSE", "product": "MIS", "order_type": "LIMIT",
+            "quantity": 140, "price": 2500.0, "stop_loss": 2475.0, "target": 2560.0, "confidence": 0.72,
+        }, bypass_market_hours=True)
+        assert res_big.is_valid is False
+        assert any("exceeds 30%" in e for e in res_big.errors)
 
     def test_short_cover_buy_never_blocked_by_cash_or_sector_cap(self, tmp_env):
         broker = tmp_env["broker"]

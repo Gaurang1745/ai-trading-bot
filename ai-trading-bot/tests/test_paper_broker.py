@@ -194,20 +194,27 @@ class TestClosePosition:
         )
         assert row is None
 
-        # Cash should increase by exit proceeds minus brokerage
+        # Under 5x MIS leverage, closing releases 20% entry margin (2500) + realized P&L (+500) - 20 brokerage
         final_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
-        expected = initial_cash + (2600.0 * 5 - 20)
+        expected = initial_cash + (2500.0 * 5 / 5.0) + (2600.0 - 2500.0) * 5 - 20
         assert final_cash == expected
 
+        # Logs ONE clean SELL closing row with qty, fill_price, and pnl (no synthetic CLOSE qty=0 row)
+        trade_rows = db.fetchall("SELECT * FROM trades WHERE symbol = 'RELIANCE'")
+        assert len(trade_rows) == 1
+        assert trade_rows[0]["transaction_type"] == "SELL"
+        assert trade_rows[0]["quantity"] == 5
+        assert trade_rows[0]["fill_price"] == 2600.0
+        assert trade_rows[0]["pnl"] == 500.0
+
     def test_close_short_position(self, broker, db):
-        # Full short round-trip: open short via apply_fill, then SL close via close_position
+        # Full short round-trip under 5x MIS margin: entry BLOCKS 20% margin (never inflates cash!)
         initial_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
         broker.apply_fill("RELIANCE", "NSE", "SELL", 5, 2500.0, "MIS", brokerage=20)
-        # Cash increased by short sale proceeds minus entry brokerage
         mid_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
-        assert mid_cash == initial_cash + (2500.0 * 5 - 20)
+        assert mid_cash == initial_cash - (2500.0 * 5 / 5.0 + 20)
 
-        # Target hit (short) at 2400 -> must DEBIT buy-to-cover cost + brokerage (net +500 - 40 brokerage)
+        # Target hit (short) at 2400 -> releases 20% margin + realized P&L (+500) - exit brokerage (net +500 - 40)
         broker.close_position("RELIANCE", 2400.0, "Target hit (short)")
 
         row = db.fetchone(

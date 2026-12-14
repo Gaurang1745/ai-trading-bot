@@ -38,11 +38,14 @@ class PaperBroker:
     All paper trading DB mutations flow through this class.
     """
 
-    def __init__(self, db, data_client, market_data=None, notifier=None):
+    def __init__(self, db, data_client, market_data=None, notifier=None, config: Optional[dict] = None):
         self.db = db
         self.data_client = data_client
         self.market_data = market_data
         self.notifier = notifier
+        self.config = config or {}
+        trading_cfg = self.config.get("trading", {}) if isinstance(self.config, dict) else {}
+        self._mis_leverage = max(1.0, float(trading_cfg.get("mis_leverage", 5.0)))
 
     # ─── ORDER EXECUTION ───
 
@@ -86,11 +89,30 @@ class PaperBroker:
             else:
                 order_id = generate_paper_order_id()
                 self.save_order(order, order_id, "OPEN", None)
-                if tx_type == "BUY" and limit_price > 0 and quantity > 0:
-                    try:
-                        self.db.reserve_cash(order_id, round(limit_price * quantity, 2))
-                    except Exception as e:
-                        logger.warning(f"Failed to reserve cash for {order_id}: {e}")
+                if limit_price > 0 and quantity > 0:
+                    reserve_amt = 0.0
+                    if product == "CNC" and tx_type == "BUY":
+                        reserve_amt = round(limit_price * quantity, 2)
+                    elif product == "MIS":
+                        # Reserve 20% (1/mis_leverage) margin on opening MIS LIMIT orders (long or short)
+                        existing = self.db.fetchone(
+                            "SELECT quantity FROM paper_positions WHERE symbol = ? AND product = 'MIS'",
+                            (symbol,),
+                        )
+                        is_closing_mis = bool(
+                            existing
+                            and (
+                                (existing["quantity"] > 0 and tx_type == "SELL")
+                                or (existing["quantity"] < 0 and tx_type == "BUY")
+                            )
+                        )
+                        if not is_closing_mis:
+                            reserve_amt = round((limit_price * quantity) / self._mis_leverage, 2)
+                    if reserve_amt > 0:
+                        try:
+                            self.db.reserve_cash(order_id, reserve_amt)
+                        except Exception as e:
+                            logger.warning(f"Failed to reserve cash for {order_id}: {e}")
                 return {
                     "order_id": order_id,
                     "status": "OPEN",
@@ -112,11 +134,12 @@ class PaperBroker:
             order_id = generate_paper_order_id()
             brokerage = MIS_BROKERAGE if product == "MIS" else 0
 
-            self.apply_fill(
+            realized_pnl = self.apply_fill(
                 symbol, exchange, tx_type, quantity, fill_price, product, brokerage,
                 stop_loss=order.get("stop_loss") or 0,
                 target=order.get("target") or 0,
-                max_hold_days=order.get("max_hold_days") or 15,
+                max_hold_days=order.get("max_hold_days") or 20,
+                record_pnl=False,
             )
             self.save_order(order, order_id, "COMPLETE", fill_price)
 
@@ -124,6 +147,7 @@ class PaperBroker:
                 "order_id": order_id,
                 "status": "COMPLETE",
                 "fill_price": fill_price,
+                "realized_pnl": realized_pnl,
                 "message": f"Paper fill: {tx_type} {quantity}x {symbol} @ {fill_price}",
             }
 
@@ -167,26 +191,42 @@ class PaperBroker:
         brokerage: float = 0,
         stop_loss: float = 0, target: float = 0,
         order_id: str = "",
-        max_hold_days: int = 15,
-    ):
+        max_hold_days: int = 20,
+        record_pnl: bool = True,
+    ) -> Optional[float]:
         """
         Apply a fill to the paper portfolio.
-        Routes to holdings (CNC) or positions (MIS), updates cash,
-        releases any reserved cash.
+        - CNC (1x delivery): debits full BUY notional, credits full SELL proceeds.
+        - MIS (5x intraday margin = 1/mis_leverage): blocks margin from paper_cash
+          on BOTH long and short entries (short-sale proceeds are NEVER credited as
+          spendable cash), and releases margin + realized P&L on close/reduction.
+        Returns realized P&L if a position/holding was reduced or closed, else None.
         """
+        realized_pnl: Optional[float] = None
         if product == "CNC":
-            self.update_holdings(
+            realized_pnl = self.update_holdings(
                 symbol, exchange, tx_type, quantity, fill_price,
                 stop_loss=stop_loss, target=target, max_hold_days=max_hold_days,
+                record_pnl=False,
             )
+            cost = fill_price * quantity
+            self.update_cash(tx_type, cost, brokerage)
         else:
-            self.update_positions(
+            cash_delta = self._compute_mis_cash_delta(
+                symbol, tx_type, quantity, fill_price, brokerage
+            )
+            realized_pnl = self.update_positions(
                 symbol, exchange, tx_type, quantity, fill_price,
                 stop_loss=stop_loss, target=target,
+                record_pnl=False,
+            )
+            self.db.execute(
+                "UPDATE paper_cash SET balance = balance + ? WHERE id = 1",
+                (round(cash_delta, 2),),
             )
 
-        cost = fill_price * quantity
-        self.update_cash(tx_type, cost, brokerage)
+        if realized_pnl is not None and record_pnl:
+            self._attach_or_record_pnl(symbol, realized_pnl, product=product, exchange=exchange, order_id=order_id)
 
         if order_id:
             try:
@@ -196,14 +236,77 @@ class PaperBroker:
                 )
             except Exception:
                 pass
+        return realized_pnl
+
+    def _compute_mis_cash_delta(
+        self, symbol: str, tx_type: str, quantity: int, fill_price: float, brokerage: float
+    ) -> float:
+        """
+        Compute exact paper_cash delta for an MIS fill under self._mis_leverage (default 5x).
+        Both longs and shorts block (notional / leverage) margin on entry; closing releases
+        that margin plus realized P&L minus brokerage.
+        """
+        lev = self._mis_leverage
+        row = self.db.fetchone(
+            "SELECT quantity, entry_price FROM paper_positions WHERE symbol = ? AND product = 'MIS'",
+            (symbol,),
+        )
+        signed_qty = quantity if tx_type == "BUY" else -quantity
+        if not row:
+            # Fresh MIS open (long or short): block 1/lev margin + brokerage
+            margin = (fill_price * quantity) / lev
+            return -(margin + brokerage)
+
+        old_qty = int(row["quantity"])
+        old_entry = float(row["entry_price"] or 0)
+        new_qty = old_qty + signed_qty
+
+        if (old_qty > 0 and signed_qty > 0) or (old_qty < 0 and signed_qty < 0):
+            # Scale-in on same side: block additional margin + brokerage
+            added_margin = (fill_price * quantity) / lev
+            return -(added_margin + brokerage)
+
+        if new_qty == 0 or (old_qty > 0 and new_qty > 0) or (old_qty < 0 and new_qty < 0):
+            # Full or partial close: release margin on closed shares + realized P&L - brokerage
+            closed_qty = abs(signed_qty)
+            margin_released = (old_entry * closed_qty) / lev
+            pnl = (
+                (fill_price - old_entry) * closed_qty
+                if old_qty > 0
+                else (old_entry - fill_price) * closed_qty
+            )
+            return margin_released + pnl - brokerage
+
+        # Reversal across zero: close entire old_qty, then block margin on remaining new_qty
+        closed_qty = abs(old_qty)
+        margin_released = (old_entry * closed_qty) / lev
+        pnl = (fill_price - old_entry) * old_qty  # signed old_qty handles both long & short
+        new_margin = (fill_price * abs(new_qty)) / lev
+        return margin_released + pnl - new_margin - brokerage
+
+    def _attach_or_record_pnl(
+        self, symbol: str, pnl: float, product: str = "MIS", exchange: str = "NSE", order_id: str = ""
+    ) -> None:
+        """Attach realized P&L to an existing trades row by order_id if present, else record a CLOSE row."""
+        if order_id:
+            existing = self.db.fetchone(
+                "SELECT id FROM trades WHERE order_id = ? LIMIT 1", (order_id,)
+            )
+            if existing:
+                self.db.execute(
+                    "UPDATE trades SET pnl = ? WHERE id = ?", (round(pnl, 2), existing["id"])
+                )
+                return
+        self.record_trade_pnl(symbol, round(pnl, 2), product=product, exchange=exchange)
 
     def update_holdings(
         self, symbol: str, exchange: str, tx_type: str,
         quantity: int, fill_price: float,
         stop_loss: float = 0, target: float = 0,
-        max_hold_days: int = 15,
-    ):
-        """CNC holding CRUD. BUY: average-up or insert. SELL: reduce or delete."""
+        max_hold_days: int = 20,
+        record_pnl: bool = True,
+    ) -> Optional[float]:
+        """CNC holding CRUD. BUY: average-up or insert. SELL: reduce or delete and return realized P&L."""
         row = self.db.fetchone(
             "SELECT * FROM paper_holdings WHERE symbol = ?", (symbol,)
         )
@@ -218,7 +321,7 @@ class PaperBroker:
                 new_sl = stop_loss if stop_loss else (row["stop_loss"] if "stop_loss" in row.keys() else 0)
                 new_tgt = target if target else (row["target"] if "target" in row.keys() else 0)
                 entry_date = (row["entry_date"] if "entry_date" in row.keys() and row["entry_date"] else today_str)
-                hold_days = max_hold_days or (row["max_hold_days"] if "max_hold_days" in row.keys() and row["max_hold_days"] else 15)
+                hold_days = max_hold_days or (row["max_hold_days"] if "max_hold_days" in row.keys() and row["max_hold_days"] else 20)
                 self.db.execute(
                     "UPDATE paper_holdings SET quantity = ?, avg_price = ?, "
                     "stop_loss = ?, target = ?, entry_date = ?, max_hold_days = ? "
@@ -230,8 +333,9 @@ class PaperBroker:
                     "INSERT OR REPLACE INTO paper_holdings "
                     "(symbol, exchange, quantity, avg_price, stop_loss, target, entry_date, max_hold_days) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (symbol, exchange, quantity, fill_price, stop_loss or 0, target or 0, today_str, max_hold_days or 15),
+                    (symbol, exchange, quantity, fill_price, stop_loss or 0, target or 0, today_str, max_hold_days or 20),
                 )
+            return None
         elif tx_type == "SELL":
             if row:
                 old_qty = row["quantity"]
@@ -249,18 +353,20 @@ class PaperBroker:
                         "UPDATE paper_holdings SET quantity = ? WHERE symbol = ?",
                         (new_qty, symbol),
                     )
-                # Record realized P&L so Day/Total P&L on the dashboard sums correctly.
-                # Without this, CNC round-trips showed 0 P&L even though cash moved.
-                self.record_trade_pnl(symbol, pnl, product="CNC", exchange=exchange)
+                if record_pnl:
+                    self.record_trade_pnl(symbol, pnl, product="CNC", exchange=exchange)
+                return pnl
+        return None
 
     def update_positions(
         self, symbol: str, exchange: str, tx_type: str,
         quantity: int, fill_price: float,
         stop_loss: float = 0, target: float = 0,
+        record_pnl: bool = True,
     ) -> Optional[float]:
         """
         MIS position CRUD. Opens, adjusts, or closes positions.
-        Returns realized P&L if position was closed, else None.
+        Returns realized P&L if position was reduced or closed, else None.
         """
         row = self.db.fetchone(
             "SELECT * FROM paper_positions WHERE symbol = ? AND product = 'MIS'",
@@ -279,7 +385,8 @@ class PaperBroker:
                     "DELETE FROM paper_positions WHERE symbol = ? AND product = 'MIS'",
                     (symbol,),
                 )
-                self.record_trade_pnl(symbol, pnl)
+                if record_pnl:
+                    self.record_trade_pnl(symbol, pnl)
                 self._close_active_thesis(symbol, f"MIS flat @ {fill_price:.2f}")
                 return pnl
             elif (old_qty > 0 and signed_qty > 0) or (old_qty < 0 and signed_qty < 0):
@@ -307,7 +414,8 @@ class PaperBroker:
                     "WHERE symbol = ? AND product = 'MIS'",
                     (new_qty, symbol),
                 )
-                self.record_trade_pnl(symbol, pnl)
+                if record_pnl:
+                    self.record_trade_pnl(symbol, pnl)
                 return pnl
             else:
                 # Reversed across zero -> realize P&L on old_qty, reset entry & side
@@ -318,7 +426,8 @@ class PaperBroker:
                     "WHERE symbol = ? AND product = 'MIS'",
                     (new_qty, fill_price, new_side, symbol),
                 )
-                self.record_trade_pnl(symbol, pnl)
+                if record_pnl:
+                    self.record_trade_pnl(symbol, pnl)
                 return pnl
         else:
             side = "BUY" if tx_type == "BUY" else "SELL"
@@ -335,8 +444,9 @@ class PaperBroker:
 
     def close_position(self, symbol: str, exit_price: float, reason: str = ""):
         """
-        Close an MIS position at exit_price. Computes P&L, deletes position,
-        updates cash (returns exit proceeds - brokerage).
+        Auto-close an MIS position at exit_price (SL/Target/15:00 square-off).
+        Releases blocked margin + settles realized P&L - brokerage, deletes position,
+        and logs ONE complete closing trade row with actual side, qty, fill_price, and pnl.
         """
         try:
             pos = self.db.fetchone(
@@ -346,32 +456,41 @@ class PaperBroker:
             if not pos:
                 return
 
-            qty = pos["quantity"]
-            entry = pos["entry_price"]
+            qty = int(pos["quantity"])
+            entry = float(pos["entry_price"] or 0)
+            exch = pos["exchange"] if "exchange" in pos.keys() and pos["exchange"] else "NSE"
+            abs_qty = abs(qty)
 
-            if qty > 0:  # Long
-                pnl = (exit_price - entry) * qty
-            else:  # Short
-                pnl = (entry - exit_price) * abs(qty)
+            if qty > 0:  # Long -> closing SELL
+                pnl = round((exit_price - entry) * abs_qty, 2)
+                close_tx = "SELL"
+            else:  # Short -> closing BUY
+                pnl = round((entry - exit_price) * abs_qty, 2)
+                close_tx = "BUY"
 
             self.db.execute(
                 "DELETE FROM paper_positions WHERE symbol = ? AND product = 'MIS'",
                 (symbol,),
             )
 
-            # Settle cash properly by side:
-            # - Long close (SELL): credit exit proceeds minus brokerage
-            # - Short close (BUY to cover): debit cover cost plus brokerage
-            if qty > 0:
-                cash_delta = exit_price * abs(qty) - MIS_BROKERAGE
-            else:
-                cash_delta = -(exit_price * abs(qty) + MIS_BROKERAGE)
+            # Release locked MIS margin + settle realized P&L minus exit brokerage
+            margin_released = (entry * abs_qty) / self._mis_leverage
+            cash_delta = round(margin_released + pnl - MIS_BROKERAGE, 2)
             self.db.execute(
                 "UPDATE paper_cash SET balance = balance + ? WHERE id = 1",
                 (cash_delta,),
             )
 
-            self.record_trade_pnl(symbol, pnl)
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            order_id = generate_paper_order_id()
+            self.db.execute(
+                """INSERT INTO trades
+                   (timestamp, symbol, exchange, transaction_type, quantity, price,
+                    product, order_type, reasoning, order_id, status, fill_price,
+                    fill_timestamp, mode, pnl)
+                   VALUES (?, ?, ?, ?, ?, ?, 'MIS', 'MARKET', ?, ?, 'COMPLETE', ?, ?, 'PAPER', ?)""",
+                (now_str, symbol, exch, close_tx, abs_qty, exit_price, reason, order_id, exit_price, now_str, pnl),
+            )
             self._close_active_thesis(symbol, f"{reason} @ {exit_price:.2f}")
 
             logger.info(

@@ -67,11 +67,15 @@ class GuardrailEngine:
         risk = config.get("risk", {})
 
         self._max_position_pct = trading.get("max_position_pct", 0.20)
+        self._max_mis_position_pct = trading.get("max_mis_position_pct", 0.30)
+        self._max_mis_gross_pct = trading.get("max_mis_gross_pct", 0.60)
+        self._mis_leverage = max(1.0, float(trading.get("mis_leverage", 5.0)))
         self._max_sector_pct = trading.get("max_sector_pct", 0.35)
-        self._max_deployed_pct = trading.get("max_deployed_pct", 0.80)
-        self._min_cash_buffer_pct = trading.get("min_cash_buffer_pct", 0.20)
+        self._max_deployed_pct = trading.get("max_deployed_pct", 0.90)
+        self._min_cash_buffer_pct = trading.get("min_cash_buffer_pct", 0.10)
+        self._min_mis_cash_buffer_pct = trading.get("min_mis_cash_buffer_pct", 0.02)
         self._min_stock_price = trading.get("min_stock_price", 10)
-        self._max_cnc_hold_days = trading.get("max_cnc_hold_days", 15)
+        self._max_cnc_hold_days = trading.get("max_cnc_hold_days", 30)
         self._unwind_days = trading.get("unwind_phase_days", 5)
         self._no_new_mis_after = trading.get("no_new_mis_after", "14:30")
 
@@ -101,6 +105,8 @@ class GuardrailEngine:
             "min_risk_reward": self._min_risk_reward,
             "max_risk_per_trade_pct": self._max_risk_per_trade_pct,
             "max_position_pct": self._max_position_pct,
+            "max_mis_position_pct": self._max_mis_position_pct,
+            "max_mis_gross_pct": self._max_mis_gross_pct,
             "max_sector_pct": self._max_sector_pct,
             "max_deployed_pct": self._max_deployed_pct,
             "min_cash_buffer_pct": self._min_cash_buffer_pct,
@@ -315,7 +321,8 @@ class GuardrailEngine:
         tighter_when_lower = {
             "daily_loss_limit_pct",
             "default_sl_pct", "max_sl_pct", "max_risk_per_trade_pct",
-            "max_position_pct", "max_sector_pct", "max_deployed_pct",
+            "max_position_pct", "max_mis_position_pct", "max_mis_gross_pct",
+            "max_sector_pct", "max_deployed_pct",
         }
 
         # Reset to base before applying
@@ -484,32 +491,55 @@ class GuardrailEngine:
 
         # ─── POSITION SIZING ───
         if not is_closing_order and portfolio_value > 0:
-            max_position = portfolio_value * self._max_position_pct
+            pos_cap_pct = self._max_mis_position_pct if product == "MIS" else self._max_position_pct
+            max_position = portfolio_value * pos_cap_pct
             if position_value > max_position:
                 errors.append(
-                    f"BLOCKED: Position value INR {position_value:,.0f} exceeds "
-                    f"{self._max_position_pct*100:.0f}% of portfolio (INR {max_position:,.0f})"
+                    f"BLOCKED: Position value ({product}) INR {position_value:,.0f} exceeds "
+                    f"{pos_cap_pct*100:.0f}% of portfolio (INR {max_position:,.0f})"
                 )
+            if product == "MIS" and position_value > 0:
+                current_mis_gross = self._current_mis_gross_notional()
+                mis_gross_after = current_mis_gross + position_value
+                max_mis_gross = portfolio_value * self._max_mis_gross_pct
+                if mis_gross_after > max_mis_gross:
+                    errors.append(
+                        f"BLOCKED: Concurrent MIS gross notional INR {mis_gross_after:,.0f} "
+                        f"({mis_gross_after/portfolio_value*100:.1f}%) exceeds "
+                        f"{self._max_mis_gross_pct*100:.0f}% cap (INR {max_mis_gross:,.0f})"
+                    )
 
-        # ─── CASH BUFFER & MAX DEPLOYED CHECK (new entries only; never block short-cover BUY!) ───
-        if not is_closing_order and tx_type == "BUY" and position_value > 0 and portfolio_value > 0:
+        # ─── CASH BUFFER, MARGIN & MAX DEPLOYED CHECK (new entries only; never block closing orders!) ───
+        if not is_closing_order and position_value > 0 and portfolio_value > 0:
             cash = self.portfolio.get_available_cash()
-            remaining_cash = cash - position_value
-            min_cash = portfolio_value * self._min_cash_buffer_pct
-            if remaining_cash < min_cash:
-                errors.append(
-                    f"BLOCKED: Order would breach {self._min_cash_buffer_pct*100:.0f}% cash buffer. "
-                    f"Cash after: INR {remaining_cash:,.0f}, Min: INR {min_cash:,.0f}"
-                )
+            if product == "CNC" and tx_type == "BUY":
+                remaining_cash = cash - position_value
+                min_cash = portfolio_value * self._min_cash_buffer_pct
+                if remaining_cash < min_cash:
+                    errors.append(
+                        f"BLOCKED: Order would breach {self._min_cash_buffer_pct*100:.0f}% cash buffer. "
+                        f"Cash after: INR {remaining_cash:,.0f}, Min: INR {min_cash:,.0f}"
+                    )
 
-            current_deployed = max(0.0, portfolio_value - cash)
-            deployed_after = current_deployed + position_value
-            max_deploy = portfolio_value * self._max_deployed_pct
-            if deployed_after > max_deploy:
-                errors.append(
-                    f"BLOCKED: Deployment INR {deployed_after:,.0f} ({deployed_after/portfolio_value*100:.1f}%) "
-                    f"exceeds max {self._max_deployed_pct*100:.0f}% cap (INR {max_deploy:,.0f})"
-                )
+                current_cnc = self._current_cnc_deployed(portfolio_value, cash)
+                deployed_after = current_cnc + position_value
+                max_deploy = portfolio_value * self._max_deployed_pct
+                if deployed_after > max_deploy:
+                    errors.append(
+                        f"BLOCKED: Gross CNC deployment INR {deployed_after:,.0f} ({deployed_after/portfolio_value*100:.1f}%) "
+                        f"exceeds max {self._max_deployed_pct*100:.0f}% cap (INR {max_deploy:,.0f})"
+                    )
+            elif product == "MIS" and tx_type in ("BUY", "SELL"):
+                # MIS intraday uses 5x leverage (1/mis_leverage margin blocked for BOTH longs & shorts)
+                margin_required = position_value / self._mis_leverage
+                remaining_cash = cash - margin_required
+                min_mis_cash = portfolio_value * self._min_mis_cash_buffer_pct
+                if remaining_cash < min_mis_cash:
+                    errors.append(
+                        f"BLOCKED: Insufficient MIS margin ({self._mis_leverage:g}x leverage). "
+                        f"Margin needed: INR {margin_required:,.0f}, Cash after: INR {remaining_cash:,.0f}, "
+                        f"Min intraday cash floor ({self._min_mis_cash_buffer_pct*100:.0f}%): INR {min_mis_cash:,.0f}"
+                    )
 
         # ─── DAILY LOSS LIMIT (entries only — always allow risk-reducing exits) ───
         if not is_closing_order and portfolio_value > 0:
@@ -796,7 +826,26 @@ class GuardrailEngine:
             (abs(price - live_ltp) / live_ltp)
             if (live_ltp > 0 and price > 0) else 0.0
         )
-        cash_after = cash - position_value if tx_type == "BUY" else cash + position_value
+        product = checked.get("product", "CNC").upper()
+        is_closing = self._is_closing_order(symbol, product, tx_type, checked.get("action", "").upper())
+        margin_required = (
+            0.0 if is_closing
+            else (position_value / self._mis_leverage if product == "MIS" else position_value)
+        )
+        if is_closing:
+            cash_after = cash + (position_value if product == "CNC" else margin_required)
+        elif product == "MIS":
+            cash_after = cash - margin_required
+        else:
+            cash_after = cash - position_value if tx_type == "BUY" else cash + position_value
+
+        current_cnc = self._current_cnc_deployed(portfolio_value, cash)
+        cnc_after = current_cnc + (position_value if (product == "CNC" and tx_type == "BUY" and not is_closing) else 0.0)
+        cnc_deployed_after_pct = (cnc_after / portfolio_value) if portfolio_value > 0 else 0.0
+        mis_gross_after = self._current_mis_gross_notional() + (
+            position_value if (product == "MIS" and not is_closing) else 0.0
+        )
+        mis_gross_after_pct = (mis_gross_after / portfolio_value) if portfolio_value > 0 else 0.0
         deployed_after_pct = (
             ((portfolio_value - cash_after) / portfolio_value)
             if portfolio_value > 0 else 0.0
@@ -808,11 +857,14 @@ class GuardrailEngine:
             "warnings": result.warnings,
             "metrics": {
                 "symbol": symbol,
+                "product": product,
                 "live_ltp": round(live_ltp, 2),
                 "entry_ref": round(entry_ref, 2),
                 "ltp_deviation_pct": round(ltp_dev_pct * 100, 2),
                 "position_value": round(position_value, 2),
                 "position_pct": round(position_pct * 100, 2),
+                "mis_leverage": self._mis_leverage if product == "MIS" else 1.0,
+                "margin_required": round(margin_required, 2),
                 "sl_pct": round(sl_pct * 100, 2),
                 "target_pct": round(target_pct * 100, 2),
                 "rr_ratio": round(rr_ratio, 2),
@@ -823,6 +875,8 @@ class GuardrailEngine:
                 "sector_after_pct": round(sector_after_pct * 100, 2),
                 "cash_after": round(cash_after, 2),
                 "deployed_after_pct": round(deployed_after_pct * 100, 2),
+                "cnc_deployed_after_pct": round(cnc_deployed_after_pct * 100, 2),
+                "mis_gross_after_pct": round(mis_gross_after_pct * 100, 2),
             },
             "upcoming_events": self._get_upcoming_events(symbol),
             "normalized_order": checked,
@@ -865,6 +919,28 @@ class GuardrailEngine:
             return [dict(r) for r in rows]
         except Exception:
             return []
+
+    def _current_cnc_deployed(self, portfolio_value: float, cash: float) -> float:
+        """Gross CNC holdings market value (falls back to portfolio_value - cash for mock portfolios)."""
+        if hasattr(self.portfolio, "get_holdings"):
+            raw_holdings = self.portfolio.get_holdings()
+            if isinstance(raw_holdings, list):
+                return sum(
+                    (h.get("last_price") or h.get("avg_price") or 0) * h.get("quantity", 0)
+                    for h in raw_holdings
+                )
+        return max(0.0, portfolio_value - cash)
+
+    def _current_mis_gross_notional(self) -> float:
+        """Sum of gross notional values across all currently open MIS positions."""
+        if hasattr(self.portfolio, "get_positions"):
+            raw_positions = self.portfolio.get_positions()
+            if isinstance(raw_positions, list):
+                return sum(
+                    (p.get("ltp") or p.get("entry") or 0) * abs(p.get("quantity", 0))
+                    for p in raw_positions
+                )
+        return 0.0
 
     def _current_sector_exposure(self, sector: str) -> float:
         """

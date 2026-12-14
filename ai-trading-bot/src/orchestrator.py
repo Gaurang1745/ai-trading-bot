@@ -327,6 +327,7 @@ class Orchestrator:
             data_client=self.data_client,
             market_data=self.market_data,
             notifier=self.notifier,
+            config=self.config,
         )
         self.execution_engine = ExecutionEngine(
             db=self.db,

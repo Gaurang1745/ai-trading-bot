@@ -40,6 +40,9 @@ class PortfolioStateManager:
         self.data_client = data_client
         self.db = db
         self._starting_capital = config.get("experiment", {}).get("starting_capital", 100000)
+        trading_cfg = config.get("trading", {})
+        self._mis_leverage = max(1.0, float(trading_cfg.get("mis_leverage", 5.0)))
+        self._min_mis_cash_buffer_pct = float(trading_cfg.get("min_mis_cash_buffer_pct", 0.02))
         self._last_quotes: dict[str, dict] = {}
 
     # ─── CORE ACCESSORS ───
@@ -91,7 +94,7 @@ class PortfolioStateManager:
                     "pnl_pct": round(pnl_pct, 2),
                     "days_held": _count_trading_days(entry_date),
                     "entry_date": entry_date,
-                    "max_hold_days": row_d.get("max_hold_days") or 15,
+                    "max_hold_days": row_d.get("max_hold_days") or 20,
                     "stop_loss": sl,
                     "target": tgt,
                 })
@@ -121,6 +124,8 @@ class PortfolioStateManager:
                 if side == "SELL":
                     pnl = -pnl
                 pnl_pct = (pnl / (entry * abs(qty)) * 100) if entry > 0 else 0
+                notional = round((ltp or entry) * abs(qty), 2)
+                margin_locked = round((entry * abs(qty)) / self._mis_leverage, 2)
                 positions.append({
                     "symbol": symbol,
                     "exchange": "NSE",
@@ -128,6 +133,8 @@ class PortfolioStateManager:
                     "quantity": abs(qty),
                     "entry": entry,
                     "ltp": ltp,
+                    "notional": notional,
+                    "margin_locked": margin_locked,
                     "pnl": round(pnl, 2),
                     "pnl_pct": round(pnl_pct, 2),
                     "stop_loss": (row["stop_loss"] if "stop_loss" in row.keys() else 0) or 0,
@@ -180,35 +187,40 @@ class PortfolioStateManager:
         reserved_cash: float,
         holdings: list[dict],
         positions: list[dict],
+        mis_leverage: float = 5.0,
     ) -> float:
         """
-        Net portfolio equity:
+        Net portfolio equity under margin-based MIS accounting:
           raw_cash (available + reserved)
           + CNC holdings market value
-          + open MIS long market value
-          - open MIS short buy-back liability (short entry proceeds sit in cash)
+          + sum(MIS margin_locked + MIS unrealized MTM P&L)
         """
         holdings_val = sum(
             (h.get("last_price") or h.get("avg_price") or 0) * h.get("quantity", 0)
             for h in holdings
         )
-        mis_net_val = 0.0
+        lev = max(1.0, float(mis_leverage or 5.0))
+        mis_equity = 0.0
         for p in positions:
-            px = p.get("ltp") or p.get("entry") or 0
-            qty = abs(p.get("quantity", 0))
+            entry = float(p.get("entry") or 0)
+            px = float(p.get("ltp") or entry or 0)
+            qty = abs(p.get("quantity") or 0)
+            margin_locked = float(p.get("margin_locked") or ((entry * qty) / lev))
             if str(p.get("side", "BUY")).upper() == "SELL":
-                mis_net_val -= px * qty
+                mtm_pnl = (entry - px) * qty
             else:
-                mis_net_val += px * qty
-        return round(available_cash + reserved_cash + holdings_val + mis_net_val, 2)
+                mtm_pnl = (px - entry) * qty
+            mis_equity += margin_locked + mtm_pnl
+        return round(available_cash + reserved_cash + holdings_val + mis_equity, 2)
 
     def total_value(self) -> float:
-        """Returns total mark-to-market portfolio equity (cash + CNC + net MIS)."""
+        """Returns total mark-to-market portfolio equity (cash + CNC + MIS margin & MTM)."""
         return self._compute_total_value(
             self.get_available_cash(),
             self.get_reserved_cash(),
             self.get_holdings(),
             self.get_positions(),
+            mis_leverage=self._mis_leverage,
         )
 
     def trades_today_count(self) -> int:
@@ -243,12 +255,28 @@ class PortfolioStateManager:
         cash = self.get_available_cash()
         reserved = self.get_reserved_cash()
         daily_pnl = self.get_daily_pnl()
-        total = self._compute_total_value(cash, reserved, holdings, positions)
+        total = self._compute_total_value(
+            cash, reserved, holdings, positions, mis_leverage=self._mis_leverage
+        )
+        cnc_deployed = round(
+            sum((h.get("last_price") or h.get("avg_price") or 0) * h.get("quantity", 0) for h in holdings),
+            2,
+        )
+        mis_margin_locked = round(sum(p.get("margin_locked", 0) for p in positions), 2)
+        mis_gross_notional = round(sum(p.get("notional", 0) for p in positions), 2)
+        usable_mis_cash = max(0.0, cash - total * self._min_mis_cash_buffer_pct)
+        mis_buying_power = round(usable_mis_cash * self._mis_leverage, 2)
 
         return {
             "total_value": total,
             "cash": cash,
             "reserved_cash": reserved,
+            "cnc_deployed": cnc_deployed,
+            "cnc_deployed_pct": round((cnc_deployed / total * 100), 2) if total > 0 else 0.0,
+            "mis_leverage": self._mis_leverage,
+            "mis_margin_locked": mis_margin_locked,
+            "mis_gross_notional": mis_gross_notional,
+            "mis_buying_power": mis_buying_power,
             "daily_pnl": daily_pnl,
             "holdings": holdings,
             "mis_positions": positions,

@@ -649,7 +649,7 @@ class TradingToolbox:
         target: Optional[float] = None,
         confidence: float = 0.0,
         exchange: str = "NSE",
-        max_hold_days: int = 10,
+        max_hold_days: int = 20,
         override_cooldown_catalyst: str = "",
     ) -> dict:
         """Dry-run an order through GuardrailEngine with fresh live LTP before committing."""
@@ -675,7 +675,7 @@ class TradingToolbox:
             "stop_loss": float(stop_loss) if stop_loss else None,
             "target": float(target) if target else None,
             "confidence": float(confidence or 0),
-            "max_hold_days": int(max_hold_days or 10),
+            "max_hold_days": int(max_hold_days or 20),
             "override_cooldown_catalyst": override_cooldown_catalyst,
         }
         return self.guardrails.dry_run_order(order)
@@ -706,7 +706,7 @@ class TradingToolbox:
         target: Optional[float] = None,
         confidence: float = 0.0,
         timeframe: str = "SWING",
-        max_hold_days: int = 10,
+        max_hold_days: int = 20,
         thesis: str = "",
         invalidation_trigger: str = "",
         reasoning: str = "",
@@ -752,7 +752,7 @@ class TradingToolbox:
             "target": float(target) if target else None,
             "confidence": float(confidence or 0),
             "timeframe": (timeframe or "SWING").upper().strip(),
-            "max_hold_days": int(max_hold_days or 10),
+            "max_hold_days": int(max_hold_days or 20),
             "reasoning": (reasoning or thesis or "")[:500],
             "override_cooldown_catalyst": override_cooldown_catalyst,
         }
@@ -1282,10 +1282,10 @@ def build_mcp_server(toolbox: TradingToolbox) -> MCPServer:
         target: float | None = None,
         confidence: float = 0.0,
         exchange: str = "NSE",
-        max_hold_days: int = 10,
+        max_hold_days: int = 20,
         override_cooldown_catalyst: str = "",
     ) -> str:
-        """Pre-flight dry-run of an order against deterministic guardrails. Returns pass/fail, errors, R:R, risk budget %, max safe qty, and sector exposure after order."""
+        """Pre-flight dry-run of an order against deterministic guardrails. Returns pass/fail, errors, margin_required (5x MIS leverage), R:R, risk budget %, max safe qty, and sector/CNC exposure after order."""
         return json.dumps(
             toolbox.simulate_order(
                 action=action, symbol=symbol, product=product, order_type=order_type,
@@ -1308,7 +1308,7 @@ def build_mcp_server(toolbox: TradingToolbox) -> MCPServer:
         target: float | None = None,
         confidence: float = 0.0,
         timeframe: str = "SWING",
-        max_hold_days: int = 10,
+        max_hold_days: int = 20,
         thesis: str = "",
         invalidation_trigger: str = "",
         reasoning: str = "",
