@@ -51,8 +51,12 @@ class DhanDataClient:
         access_token: str,
         notifier=None,
         shared_cache_path: Optional[str] = None,
+        token_file: Optional[str] = None,
     ):
         self._client_id = client_id
+        self._access_token = access_token
+        self._token_file = token_file
+        self._token_file_mtime: float = self._read_token_mtime()
         self.dhan = self._build_sdk_client(client_id, access_token)
         self.notifier = notifier
         self._shared_cache = None
@@ -94,9 +98,39 @@ class DhanDataClient:
             return DhanHQ(DhanContext(client_id, access_token))
         return DhanHQ(client_id=client_id, access_token=access_token)
 
+    def _read_token_mtime(self) -> float:
+        if not self._token_file:
+            return 0.0
+        try:
+            import os as _os
+            return _os.path.getmtime(self._token_file)
+        except OSError:
+            return 0.0
+
+    def _sync_shared_token_if_updated(self) -> None:
+        """Hot-reload shared data/dhan_token.json if another co-located process refreshed it."""
+        if not self._token_file:
+            return
+        mtime = self._read_token_mtime()
+        if mtime <= self._token_file_mtime:
+            return
+        try:
+            import json as _json
+            with open(self._token_file, "r", encoding="utf-8") as f:
+                data = _json.load(f)
+            new_tok = (data or {}).get("accessToken", "")
+            self._token_file_mtime = mtime
+            if new_tok and new_tok != self._access_token:
+                self.refresh_access_token(new_tok)
+                logger.info("DhanDataClient hot-reloaded updated shared token from disk")
+        except Exception as e:
+            logger.debug(f"Shared token reload skipped: {e}")
+
     def refresh_access_token(self, new_token: str) -> None:
         """Swap in a refreshed Dhan access token (keeps symbol maps & rate limiter)."""
+        self._access_token = new_token
         self.dhan = self._build_sdk_client(self._client_id, new_token)
+        self._token_file_mtime = self._read_token_mtime()
 
     def _ensure_mapping(self, keys: list[str]) -> None:
         """Ensure all keys have security_id mappings. Load instruments if needed."""
@@ -212,9 +246,9 @@ class DhanDataClient:
     def _call_market_feed(self, method_name: str, seg_groups: dict) -> dict:
         """
         Call a Dhan market-feed method (ticker_data / ohlc_data) with
-        rate-limit awareness. Retries up to 3 times on HTTP 805 with
-        2 s, 4 s, 8 s backoff. Returns the SDK's wrapped response dict.
+        rate-limit awareness and shared-token hot-reload.
         """
+        self._sync_shared_token_if_updated()
         method = getattr(self.dhan, method_name)
         backoff = 2.0
         for attempt in range(3):
@@ -453,6 +487,7 @@ class DhanDataClient:
             cached = self._shared_cache.get_intraday_candles(security_id, interval, td)
             if cached is not None:
                 return cached
+        self._sync_shared_token_if_updated()
         self._limiter.wait()
         resp = self._retry(lambda: self.dhan.intraday_minute_data(
             security_id=security_id,

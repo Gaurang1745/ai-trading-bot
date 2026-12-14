@@ -21,6 +21,7 @@ paths:
 data:
   shared_cache_path: "data/shared_market_cache.db"
   refresh_daily_cache_at_eod: false   # Shared daily parquet cache refreshed once by primary bot
+  owns_dhan_token_refresh: false      # Reloads primary bot's 06:30 token at 06:35 (never invalidates it)
 
 trading:
   mode: "PAPER"

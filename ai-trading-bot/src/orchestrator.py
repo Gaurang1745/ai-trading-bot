@@ -301,10 +301,12 @@ class Orchestrator:
             if not client_id:
                 logger.warning("Dhan client_id not configured. Data client unavailable.")
                 return
+            token_file = os.path.join(self._project_root, "data", "dhan_token.json")
             self.dhan_auth = DhanAuth(
                 client_id=client_id,
                 pin=pin,
                 totp_secret=totp_secret,
+                token_file=token_file,
                 fallback_token=fallback_token,
             )
             access_token = self.dhan_auth.get_token()
@@ -320,6 +322,7 @@ class Orchestrator:
                 access_token=access_token,
                 notifier=self.notifier,
                 shared_cache_path=shared_cache_path or None,
+                token_file=token_file,
             )
             logger.info("Dhan data client initialized")
         except Exception as e:
@@ -832,10 +835,13 @@ class Orchestrator:
         """Start APScheduler with all v2 hybrid cadence + deterministic jobs."""
         self._scheduler = BackgroundScheduler(timezone="Asia/Kolkata")
 
-        # 06:30 Daily Dhan TOTP token refresh
+        # Daily Dhan TOTP token refresh: primary bot refreshes at 06:30,
+        # secondary bots reload the shared token file at 06:35 so they never invalidate primary's token.
+        owns_token_refresh = bool(self.config.get("data", {}).get("owns_dhan_token_refresh", True))
+        tok_min = 30 if owns_token_refresh else 35
         self._scheduler.add_job(
             self._run_token_refresh,
-            CronTrigger(hour=6, minute=30, timezone="Asia/Kolkata"),
+            CronTrigger(hour=6, minute=tok_min, timezone="Asia/Kolkata"),
             id="dhan_token_refresh", replace_existing=True,
         )
 
@@ -955,7 +961,12 @@ class Orchestrator:
             logger.warning("Token refresh skipped: DhanAuth not configured")
             return
         try:
-            new_token = self.dhan_auth.force_refresh()
+            owns_token_refresh = bool(self.config.get("data", {}).get("owns_dhan_token_refresh", True))
+            if owns_token_refresh:
+                new_token = self.dhan_auth.force_refresh()
+            else:
+                # Secondary bot: read primary bot's freshly refreshed shared token file (only minting if stale)
+                new_token = self.dhan_auth.get_token(reload_from_disk=True)
             if self.data_client:
                 if hasattr(self.data_client, "refresh_access_token"):
                     self.data_client.refresh_access_token(new_token)
@@ -964,7 +975,9 @@ class Orchestrator:
                     dhan.access_token = new_token
                     if isinstance(getattr(dhan, "header", None), dict):
                         dhan.header["access-token"] = new_token
-                logger.info("Dhan token refreshed and wired into data client")
+                logger.info(
+                    f"Dhan token {'refreshed' if owns_token_refresh else 'reloaded from shared cache'} and wired into data client"
+                )
         except Exception as e:
             logger.error(f"Dhan token refresh failed: {e}")
             if self.notifier:

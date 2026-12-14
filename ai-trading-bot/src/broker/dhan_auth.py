@@ -63,12 +63,14 @@ class DhanAuth:
 
     # ─── PUBLIC ───
 
-    def get_token(self) -> str:
+    def get_token(self, reload_from_disk: bool = False) -> str:
         """
         Return a valid Dhan access token. Refresh if close to expiry.
-        Falls back to DHAN_ACCESS_TOKEN env if refresh is not possible
-        (missing PIN/TOTP secret) — useful for local dev / one-off runs.
+        Set `reload_from_disk=True` to re-read shared `data/dhan_token.json`
+        (used by co-located secondary bots after the primary refreshes at 06:30).
         """
+        if reload_from_disk:
+            self._cached = None
         self._load_cache_if_missing()
         if self._cached and self._is_fresh(self._cached):
             return self._cached["accessToken"]
