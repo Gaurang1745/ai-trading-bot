@@ -851,6 +851,10 @@ class GuardrailEngine:
             if portfolio_value > 0 else 0.0
         )
 
+        from src.trading.paper_broker import estimate_roundtrip_charges
+        est_rt_charges = estimate_roundtrip_charges(position_value, product, exchange) if position_value > 0 else 0.0
+        breakeven_move_pct = (est_rt_charges / position_value * 100.0) if position_value > 0 else 0.0
+
         return {
             "is_valid": result.is_valid,
             "errors": result.errors,
@@ -865,6 +869,8 @@ class GuardrailEngine:
                 "position_pct": round(position_pct * 100, 2),
                 "mis_leverage": self._mis_leverage if product == "MIS" else 1.0,
                 "margin_required": round(margin_required, 2),
+                "est_roundtrip_charges": est_rt_charges,
+                "breakeven_move_pct": round(breakeven_move_pct, 3),
                 "sl_pct": round(sl_pct * 100, 2),
                 "target_pct": round(target_pct * 100, 2),
                 "rr_ratio": round(rr_ratio, 2),

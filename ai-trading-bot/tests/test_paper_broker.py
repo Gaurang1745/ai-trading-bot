@@ -178,6 +178,8 @@ class TestUpdatePositions:
 
 class TestClosePosition:
     def test_close_long_position(self, broker, db):
+        from src.trading.paper_broker import calculate_zerodha_charges
+
         db.execute(
             "INSERT INTO paper_positions "
             "(symbol, exchange, product, quantity, entry_price, side, entry_timestamp) "
@@ -194,44 +196,87 @@ class TestClosePosition:
         )
         assert row is None
 
-        # Under 5x MIS leverage, closing releases 20% entry margin (2500) + realized P&L (+500) - 20 brokerage
+        # Under 5x MIS leverage + Zerodha charges, closing releases 20% entry margin + gross P&L - exit charges
+        entry_chg = calculate_zerodha_charges(2500.0 * 5, "MIS", "BUY", "NSE")["total"]
+        exit_chg = calculate_zerodha_charges(2600.0 * 5, "MIS", "SELL", "NSE")["total"]
         final_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
-        expected = initial_cash + (2500.0 * 5 / 5.0) + (2600.0 - 2500.0) * 5 - 20
-        assert final_cash == expected
+        expected = round(initial_cash + (2500.0 * 5 / 5.0) + (2600.0 - 2500.0) * 5 - exit_chg, 2)
+        assert round(final_cash, 2) == expected
 
-        # Logs ONE clean SELL closing row with qty, fill_price, and pnl (no synthetic CLOSE qty=0 row)
+        # Logs ONE clean SELL closing row with net-of-charges P&L (no synthetic CLOSE qty=0 row)
         trade_rows = db.fetchall("SELECT * FROM trades WHERE symbol = 'RELIANCE'")
         assert len(trade_rows) == 1
         assert trade_rows[0]["transaction_type"] == "SELL"
         assert trade_rows[0]["quantity"] == 5
         assert trade_rows[0]["fill_price"] == 2600.0
-        assert trade_rows[0]["pnl"] == 500.0
+        assert trade_rows[0]["pnl"] == round(500.0 - entry_chg - exit_chg, 2)
 
     def test_close_short_position(self, broker, db):
-        # Full short round-trip under 5x MIS margin: entry BLOCKS 20% margin (never inflates cash!)
-        initial_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
-        broker.apply_fill("RELIANCE", "NSE", "SELL", 5, 2500.0, "MIS", brokerage=20)
-        mid_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
-        assert mid_cash == initial_cash - (2500.0 * 5 / 5.0 + 20)
+        from src.trading.paper_broker import calculate_zerodha_charges
 
-        # Target hit (short) at 2400 -> releases 20% margin + realized P&L (+500) - exit brokerage (net +500 - 40)
-        broker.close_position("RELIANCE", 2400.0, "Target hit (short)")
+        # Full short round-trip under 5x MIS margin + Zerodha charges:
+        # entry BLOCKS 20% margin + entry charges (never inflates cash!)
+        initial_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
+        entry_chg = calculate_zerodha_charges(2500.0 * 5, "MIS", "SELL", "NSE")["total"]
+        exit_chg = calculate_zerodha_charges(2400.0 * 5, "MIS", "BUY", "NSE")["total"]
+        broker.apply_fill("RELIANCE", "NSE", "SELL", 5, 2500.0, "MIS", brokerage=None)
+        mid_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
+        assert round(mid_cash, 2) == round(initial_cash - (2500.0 * 5 / 5.0 + entry_chg), 2)
+
+        # Target hit (short) at 2400 -> net cash change == exact net P&L (500 - entry_chg - exit_chg)
+        ev = broker.close_position("RELIANCE", 2400.0, "Target hit (short)")
 
         row = db.fetchone(
             "SELECT * FROM paper_positions WHERE symbol = 'RELIANCE'"
         )
         assert row is None
         final_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
-        assert final_cash == initial_cash + 500.0 - 40.0
+        expected_net = round(500.0 - entry_chg - exit_chg, 2)
+        assert round(final_cash - initial_cash, 2) == expected_net
+        assert ev["pnl"] == expected_net
 
     def test_close_short_position_at_loss_debits_cash(self, broker, db):
-        # JSWINFRA regression: short SL loss must reduce cash, never create phantom cash
+        from src.trading.paper_broker import calculate_zerodha_charges
+
+        # JSWINFRA regression: short SL loss must reduce cash by exact net loss (gross + entry + exit charges)
         initial_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
-        broker.apply_fill("JSWINFRA", "NSE", "SELL", 180, 321.29, "MIS", brokerage=20)
-        broker.close_position("JSWINFRA", 329.90, "SL triggered (short)")
+        entry_chg = calculate_zerodha_charges(321.29 * 180, "MIS", "SELL", "NSE")["total"]
+        exit_chg = calculate_zerodha_charges(329.90 * 180, "MIS", "BUY", "NSE")["total"]
+        broker.apply_fill("JSWINFRA", "NSE", "SELL", 180, 321.29, "MIS", brokerage=None)
+        ev = broker.close_position("JSWINFRA", 329.90, "SL triggered (short)")
         final_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
-        expected_pnl = (321.29 - 329.90) * 180  # -1549.80
-        assert round(final_cash - initial_cash, 2) == round(expected_pnl - 40.0, 2)
+        expected_net = round((321.29 - 329.90) * 180 - entry_chg - exit_chg, 2)
+        assert round(final_cash - initial_cash, 2) == expected_net
+        assert ev["pnl"] == expected_net
+
+    def test_zerodha_cnc_and_mis_charge_schedule_and_reconciliation(self, broker, db):
+        from src.trading.paper_broker import calculate_zerodha_charges, estimate_roundtrip_charges
+
+        # Verify Rs 2,00,000 MIS round-trip charges (Rs 20/leg cap + 0.025% sell STT + exch + SEBI + stamp + 18% GST)
+        mis_buy = calculate_zerodha_charges(200000.0, "MIS", "BUY", "NSE")
+        mis_sell = calculate_zerodha_charges(200000.0, "MIS", "SELL", "NSE")
+        assert mis_buy["brokerage"] == 20.0
+        assert mis_buy["stt"] == 0.0
+        assert mis_sell["brokerage"] == 20.0
+        assert mis_sell["stt"] == 50.0  # 0.025% of 2L
+        assert 110.0 < estimate_roundtrip_charges(200000.0, "MIS", "NSE") < 125.0
+
+        # Verify Rs 1,00,000 CNC round-trip charges (0 brok + 0.1% STT both ways + 0.015% buy stamp + 13.50+GST DP)
+        cnc_buy = calculate_zerodha_charges(100000.0, "CNC", "BUY", "NSE")
+        cnc_sell = calculate_zerodha_charges(100000.0, "CNC", "SELL", "NSE")
+        assert cnc_buy["brokerage"] == 0.0 and cnc_sell["brokerage"] == 0.0
+        assert cnc_buy["stt"] == 100.0 and cnc_sell["stt"] == 100.0
+        assert cnc_buy["stamp_duty"] == 15.0 and cnc_sell["stamp_duty"] == 0.0
+        assert cnc_sell["dp"] == 13.5
+        assert 230.0 < estimate_roundtrip_charges(100000.0, "CNC", "NSE") < 245.0
+
+        # Full CNC buy -> sell cash change must equal exact net realized P&L to the paisa
+        initial_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
+        broker.apply_fill("INFY", "NSE", "BUY", 10, 1500.0, "CNC", brokerage=None)
+        net_pnl = broker.apply_fill("INFY", "NSE", "SELL", 10, 1600.0, "CNC", brokerage=None, record_pnl=False)
+        final_cash = db.fetchone("SELECT balance FROM paper_cash WHERE id = 1")["balance"]
+        assert round(final_cash - initial_cash, 2) == net_pnl
+        assert net_pnl < 1000.0  # strictly less than Rs 1,000 gross after STT + DP + stamp + GST
 
     def test_update_positions_weighted_avg_on_short_scale_in(self, broker, db):
         # KPITTECH regression: scaling into a short must weighted-average entry_price

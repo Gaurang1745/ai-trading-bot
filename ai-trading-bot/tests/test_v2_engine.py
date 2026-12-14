@@ -200,14 +200,19 @@ class TestPaperBrokerV2:
         }
         broker.market_data = mock_md
 
+        from src.trading.paper_broker import calculate_zerodha_charges
+        buy_chg = calculate_zerodha_charges(20 * 2500.0, "CNC", "BUY", "NSE")["total"]
+        sell_chg = calculate_zerodha_charges(20 * 2450.0, "CNC", "SELL", "NSE")["total"]
+
         events = broker.check_holding_sl_targets()
         assert len(events) == 1
         assert events[0]["event"] == "CNC_SL_HIT"
         assert events[0]["exit_price"] == 2450.0
-        assert events[0]["pnl"] == -1000.0
+        assert events[0]["pnl"] == round(-1000.0 - buy_chg - sell_chg, 2)
         assert db.fetchone("SELECT * FROM paper_holdings WHERE symbol='RELIANCE'") is None
 
     def test_cnc_target_auto_executes(self, tmp_env):
+        from src.trading.paper_broker import calculate_zerodha_charges
         broker = tmp_env["broker"]
         broker.execute_order({
             "symbol": "RELIANCE",
@@ -226,10 +231,12 @@ class TestPaperBrokerV2:
         }
         broker.market_data = mock_md
 
+        buy_chg = calculate_zerodha_charges(10 * 2500.0, "CNC", "BUY", "NSE")["total"]
+        sell_chg = calculate_zerodha_charges(10 * 2600.0, "CNC", "SELL", "NSE")["total"]
         events = broker.check_holding_sl_targets()
         assert len(events) == 1
         assert events[0]["event"] == "CNC_TARGET_HIT"
-        assert events[0]["pnl"] == 1000.0
+        assert events[0]["pnl"] == round(1000.0 - buy_chg - sell_chg, 2)
 
     def test_days_held_calculated_from_entry_date(self, tmp_env):
         db = tmp_env["db"]

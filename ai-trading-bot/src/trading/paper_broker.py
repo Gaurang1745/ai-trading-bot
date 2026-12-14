@@ -21,8 +21,77 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-MIS_BROKERAGE = 20  # Zerodha flat fee per intraday trade
+MIS_BROKERAGE = 20  # Zerodha flat cap per intraday order (min of 0.03% or INR 20)
 SLIPPAGE_PCT = 0.0005  # 0.05% adverse slippage for MARKET orders
+
+# Zerodha Indian Equity Statutory & Regulatory Charge Rates
+_NSE_EXCHANGE_TXN_PCT = 0.0000297   # 0.00297% NSE equity transaction charge
+_BSE_EXCHANGE_TXN_PCT = 0.0000375   # 0.00375% BSE equity transaction charge
+_SEBI_TURNOVER_PCT = 0.000001       # 0.0001% (INR 10 per crore)
+_CNC_STT_PCT = 0.001                # 0.10% on both BUY and SELL
+_MIS_STT_SELL_PCT = 0.00025         # 0.025% on SELL side only
+_CNC_STAMP_BUY_PCT = 0.00015        # 0.015% on BUY side only
+_MIS_STAMP_BUY_PCT = 0.00003        # 0.003% on BUY side only
+_GST_RATE = 0.18                    # 18% GST on (brokerage + exchange_txn + sebi)
+_CDSL_DP_SELL_CHARGE = 13.50        # INR 13.50 + 18% GST (= INR 15.93) on CNC SELL
+
+
+def calculate_zerodha_charges(
+    turnover: float,
+    product: str,
+    tx_type: str,
+    exchange: str = "NSE",
+) -> dict:
+    """
+    Compute realistic Zerodha equity brokerage + statutory taxes for ONE executed leg.
+    Returns dict with component breakdown and rounded `total`.
+    """
+    turnover = max(0.0, float(turnover or 0.0))
+    if turnover <= 0:
+        return {
+            "brokerage": 0.0, "stt": 0.0, "exchange_txn": 0.0,
+            "sebi": 0.0, "stamp_duty": 0.0, "gst": 0.0, "dp": 0.0, "total": 0.0,
+        }
+
+    prod = (product or "CNC").upper().strip()
+    tx = (tx_type or "BUY").upper().strip()
+    exch = (exchange or "NSE").upper().strip()
+
+    brokerage = 0.0 if prod == "CNC" else min(float(MIS_BROKERAGE), turnover * 0.0003)
+    if prod == "CNC":
+        stt = turnover * _CNC_STT_PCT
+        stamp_duty = turnover * _CNC_STAMP_BUY_PCT if tx == "BUY" else 0.0
+        dp_base = _CDSL_DP_SELL_CHARGE if tx == "SELL" else 0.0
+    else:
+        stt = turnover * _MIS_STT_SELL_PCT if tx == "SELL" else 0.0
+        stamp_duty = turnover * _MIS_STAMP_BUY_PCT if tx == "BUY" else 0.0
+        dp_base = 0.0
+
+    exch_rate = _BSE_EXCHANGE_TXN_PCT if exch == "BSE" else _NSE_EXCHANGE_TXN_PCT
+    exchange_txn = turnover * exch_rate
+    sebi = turnover * _SEBI_TURNOVER_PCT
+    gst = (brokerage + exchange_txn + sebi + dp_base) * _GST_RATE
+    total = round(brokerage + stt + exchange_txn + sebi + stamp_duty + dp_base + gst, 2)
+
+    return {
+        "brokerage": round(brokerage, 2),
+        "stt": round(stt, 2),
+        "exchange_txn": round(exchange_txn, 2),
+        "sebi": round(sebi, 2),
+        "stamp_duty": round(stamp_duty, 2),
+        "dp": round(dp_base, 2),
+        "gst": round(gst, 2),
+        "total": total,
+    }
+
+
+def estimate_roundtrip_charges(turnover: float, product: str, exchange: str = "NSE") -> float:
+    """Estimate total Zerodha BUY + SELL charges for a round-trip of `turnover`."""
+    if turnover <= 0:
+        return 0.0
+    buy_c = calculate_zerodha_charges(turnover, product, "BUY", exchange)["total"]
+    sell_c = calculate_zerodha_charges(turnover, product, "SELL", exchange)["total"]
+    return round(buy_c + sell_c, 2)
 
 
 def generate_paper_order_id() -> str:
@@ -132,10 +201,13 @@ class PaperBroker:
 
         if fill_price:
             order_id = generate_paper_order_id()
-            brokerage = MIS_BROKERAGE if product == "MIS" else 0
+            leg_charges = calculate_zerodha_charges(
+                fill_price * quantity, product, tx_type, exchange
+            )["total"]
 
             realized_pnl = self.apply_fill(
-                symbol, exchange, tx_type, quantity, fill_price, product, brokerage,
+                symbol, exchange, tx_type, quantity, fill_price, product,
+                brokerage=None,
                 stop_loss=order.get("stop_loss") or 0,
                 target=order.get("target") or 0,
                 max_hold_days=order.get("max_hold_days") or 20,
@@ -147,8 +219,9 @@ class PaperBroker:
                 "order_id": order_id,
                 "status": "COMPLETE",
                 "fill_price": fill_price,
+                "charges": leg_charges,
                 "realized_pnl": realized_pnl,
-                "message": f"Paper fill: {tx_type} {quantity}x {symbol} @ {fill_price}",
+                "message": f"Paper fill: {tx_type} {quantity}x {symbol} @ {fill_price} (charges INR {leg_charges:.2f})",
             }
 
         return {
@@ -188,7 +261,7 @@ class PaperBroker:
     def apply_fill(
         self, symbol: str, exchange: str, tx_type: str,
         quantity: int, fill_price: float, product: str,
-        brokerage: float = 0,
+        brokerage: Optional[float] = None,
         stop_loss: float = 0, target: float = 0,
         order_id: str = "",
         max_hold_days: int = 20,
@@ -196,30 +269,72 @@ class PaperBroker:
     ) -> Optional[float]:
         """
         Apply a fill to the paper portfolio.
-        - CNC (1x delivery): debits full BUY notional, credits full SELL proceeds.
-        - MIS (5x intraday margin = 1/mis_leverage): blocks margin from paper_cash
-          on BOTH long and short entries (short-sale proceeds are NEVER credited as
-          spendable cash), and releases margin + realized P&L on close/reduction.
+        - CNC (1x delivery): debits full BUY notional + Zerodha charges, credits SELL proceeds - charges.
+        - MIS (5x intraday margin = 1/mis_leverage): blocks margin + Zerodha charges from paper_cash
+          on BOTH long and short entries (short-sale proceeds are NEVER credited as spendable cash),
+          and releases margin + realized P&L - exit charges on close/reduction.
+        When `brokerage` is None (default for all live/simulated fills), exact Zerodha statutory
+        charges (brokerage, STT, exchange txn, SEBI, stamp duty, GST, DP) are deducted from cash
+        and subtracted from realized P&L so reported P&L is true net-after-tax profit.
         Returns realized P&L if a position/holding was reduced or closed, else None.
         """
+        use_zerodha = brokerage is None
+        leg_charges = (
+            calculate_zerodha_charges(fill_price * quantity, product, tx_type, exchange)["total"]
+            if use_zerodha
+            else float(brokerage)
+        )
+
         realized_pnl: Optional[float] = None
         if product == "CNC":
+            # Capture pre-sell holding avg_price to compute net-of-charges round-trip P&L
+            pre_holding = (
+                self.db.fetchone("SELECT quantity, avg_price FROM paper_holdings WHERE symbol = ?", (symbol,))
+                if (tx_type == "SELL" and use_zerodha)
+                else None
+            )
             realized_pnl = self.update_holdings(
                 symbol, exchange, tx_type, quantity, fill_price,
                 stop_loss=stop_loss, target=target, max_hold_days=max_hold_days,
                 record_pnl=False,
             )
+            if realized_pnl is not None and use_zerodha and pre_holding:
+                sold_qty = min(quantity, int(pre_holding["quantity"]))
+                buy_chg = calculate_zerodha_charges(
+                    float(pre_holding["avg_price"]) * sold_qty, "CNC", "BUY", exchange
+                )["total"]
+                realized_pnl = round(realized_pnl - buy_chg - leg_charges, 2)
             cost = fill_price * quantity
-            self.update_cash(tx_type, cost, brokerage)
+            self.update_cash(tx_type, cost, leg_charges)
         else:
+            pre_pos = (
+                self.db.fetchone(
+                    "SELECT quantity, entry_price FROM paper_positions WHERE symbol = ? AND product = 'MIS'",
+                    (symbol,),
+                )
+                if use_zerodha
+                else None
+            )
             cash_delta = self._compute_mis_cash_delta(
-                symbol, tx_type, quantity, fill_price, brokerage
+                symbol, tx_type, quantity, fill_price, leg_charges
             )
             realized_pnl = self.update_positions(
                 symbol, exchange, tx_type, quantity, fill_price,
                 stop_loss=stop_loss, target=target,
                 record_pnl=False,
             )
+            if realized_pnl is not None and use_zerodha and pre_pos:
+                old_qty = int(pre_pos["quantity"])
+                old_entry = float(pre_pos["entry_price"] or 0)
+                closed_qty = min(quantity, abs(old_qty))
+                entry_side = "BUY" if old_qty > 0 else "SELL"
+                entry_chg = calculate_zerodha_charges(
+                    old_entry * closed_qty, "MIS", entry_side, exchange
+                )["total"]
+                exit_chg = calculate_zerodha_charges(
+                    fill_price * closed_qty, "MIS", tx_type, exchange
+                )["total"]
+                realized_pnl = round(realized_pnl - entry_chg - exit_chg, 2)
             self.db.execute(
                 "UPDATE paper_cash SET balance = balance + ? WHERE id = 1",
                 (round(cash_delta, 2),),
@@ -462,20 +577,25 @@ class PaperBroker:
             abs_qty = abs(qty)
 
             if qty > 0:  # Long -> closing SELL
-                pnl = round((exit_price - entry) * abs_qty, 2)
-                close_tx = "SELL"
+                gross_pnl = (exit_price - entry) * abs_qty
+                entry_tx, close_tx = "BUY", "SELL"
             else:  # Short -> closing BUY
-                pnl = round((entry - exit_price) * abs_qty, 2)
-                close_tx = "BUY"
+                gross_pnl = (entry - exit_price) * abs_qty
+                entry_tx, close_tx = "SELL", "BUY"
+
+            entry_charges = calculate_zerodha_charges(entry * abs_qty, "MIS", entry_tx, exch)["total"]
+            exit_charges = calculate_zerodha_charges(exit_price * abs_qty, "MIS", close_tx, exch)["total"]
+            pnl = round(gross_pnl - entry_charges - exit_charges, 2)
 
             self.db.execute(
                 "DELETE FROM paper_positions WHERE symbol = ? AND product = 'MIS'",
                 (symbol,),
             )
 
-            # Release locked MIS margin + settle realized P&L minus exit brokerage
+            # Release locked MIS margin + settle gross P&L minus exit Zerodha charges
+            # (entry charges were already deducted from paper_cash on open -> net cash delta == pnl!)
             margin_released = (entry * abs_qty) / self._mis_leverage
-            cash_delta = round(margin_released + pnl - MIS_BROKERAGE, 2)
+            cash_delta = round(margin_released + gross_pnl - exit_charges, 2)
             self.db.execute(
                 "UPDATE paper_cash SET balance = balance + ? WHERE id = 1",
                 (cash_delta,),
@@ -536,12 +656,15 @@ class PaperBroker:
             qty = holding["quantity"]
             avg_price = holding["avg_price"]
             exch = holding["exchange"] if "exchange" in holding.keys() else exchange
-            pnl = round((exit_price - avg_price) * qty, 2)
+            gross_pnl = (exit_price - avg_price) * qty
+            buy_charges = calculate_zerodha_charges(avg_price * qty, "CNC", "BUY", exch)["total"]
+            sell_charges = calculate_zerodha_charges(exit_price * qty, "CNC", "SELL", exch)["total"]
+            pnl = round(gross_pnl - buy_charges - sell_charges, 2)
 
             self.db.execute(
                 "DELETE FROM paper_holdings WHERE symbol = ?", (symbol,)
             )
-            self.update_cash("SELL", exit_price * qty, brokerage=0)
+            self.update_cash("SELL", exit_price * qty, brokerage=sell_charges)
 
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             order_id = generate_paper_order_id()
@@ -733,7 +856,7 @@ class PaperBroker:
                 self.apply_fill(
                     symbol, exchange, tx_type, order["quantity"],
                     trigger_price, order.get("product", "CNC"),
-                    brokerage=MIS_BROKERAGE if order.get("product") == "MIS" else 0,
+                    brokerage=None,
                     order_id=order["order_id"],
                 )
 
@@ -795,12 +918,12 @@ class PaperBroker:
                 )
                 sl_val = (trade_meta["stop_loss"] if trade_meta and trade_meta["stop_loss"] else order.get("trigger_price") or 0)
                 tgt_val = (trade_meta["target"] if trade_meta and trade_meta["target"] else 0)
-                hold_days = (trade_meta["max_hold_days"] if trade_meta and trade_meta["max_hold_days"] else 15)
+                hold_days = (trade_meta["max_hold_days"] if trade_meta and trade_meta["max_hold_days"] else 20)
 
                 self.apply_fill(
                     symbol, exchange, tx_type, order["quantity"],
                     fill_price, order.get("product", "CNC"),
-                    brokerage=MIS_BROKERAGE if order.get("product") == "MIS" else 0,
+                    brokerage=None,
                     stop_loss=sl_val,
                     target=tgt_val,
                     order_id=order["order_id"],
