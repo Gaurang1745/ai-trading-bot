@@ -1,9 +1,16 @@
 # AI Trading Bot v2 Configuration (Antigravity CLI + Gemini 4 Neon + MCP)
 
 experiment:
+  id: "swing"
+  name: "Exp 2A: Hybrid Swing + MIS"
+  email_tag: "[Swing+MIS]"
   start_date: "2026-12-11"
   duration_days: 180
   starting_capital: 1000000  # ₹10 lakh
+
+data:
+  shared_cache_path: "data/shared_market_cache.db"
+  refresh_daily_cache_at_eod: true
 
 trading:
   mode: "PAPER"

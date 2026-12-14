@@ -178,10 +178,20 @@ class Orchestrator:
         self.guardrail_logger = GuardrailLogger(log_dir=os.path.join(log_dir, "guardrails"))
         self.pnl_logger = PnLLogger(log_dir=os.path.join(log_dir, "pnl"))
 
-        # Playbook & Antigravity CLI Agent Harness
+        # Playbook, isolated agent workspace & Antigravity CLI Agent Harness
+        paths_cfg = self.config.get("paths", {}) or {}
+
+        def _abs_path(rel_or_abs: str) -> str:
+            return rel_or_abs if os.path.isabs(rel_or_abs) else os.path.join(self._project_root, rel_or_abs)
+
+        self._playbook_path = _abs_path(paths_cfg.get("playbook", os.path.join("config", "playbook.yaml")))
+        self._risk_config_path = _abs_path(paths_cfg.get("risk_config", os.path.join("src", "agents", "risk_config.yaml")))
+        self._agent_workspace = _abs_path(paths_cfg["agent_workspace"]) if paths_cfg.get("agent_workspace") else self._project_root
+        self._outputs_dir = _abs_path(paths_cfg.get("outputs_dir", os.path.join("src", "agents", "outputs")))
+
         self.playbook_manager = PlaybookManager(
-            playbook_path=os.path.join(self._project_root, "config", "playbook.yaml"),
-            risk_config_path=os.path.join(self._project_root, "src", "agents", "risk_config.yaml"),
+            playbook_path=self._playbook_path,
+            risk_config_path=self._risk_config_path,
         )
         self.quota_guard = QuotaGuard(
             config=self.config,
@@ -197,6 +207,7 @@ class Orchestrator:
             notifier=self.notifier,
             email_notifier=self.email_notifier,
             project_root=self._project_root,
+            agent_workspace=self._agent_workspace,
             session_id=self.session_id,
             quota_guard=self.quota_guard,
         )
@@ -278,10 +289,18 @@ class Orchestrator:
                 fallback_token=fallback_token,
             )
             access_token = self.dhan_auth.get_token()
+            data_cfg = self.config.get("data", {}) or {}
+            raw_cache_path = data_cfg.get("shared_cache_path", os.path.join("data", "shared_market_cache.db"))
+            shared_cache_path = (
+                raw_cache_path
+                if (not raw_cache_path or os.path.isabs(raw_cache_path))
+                else os.path.join(self._project_root, raw_cache_path)
+            )
             self.data_client = DhanDataClient(
                 client_id=client_id,
                 access_token=access_token,
                 notifier=self.notifier,
+                shared_cache_path=shared_cache_path or None,
             )
             logger.info("Dhan data client initialized")
         except Exception as e:
@@ -321,6 +340,7 @@ class Orchestrator:
             instrument_manager=self.instruments,
             notifier=self.notifier,
             db=self.db,
+            risk_override_path=self._risk_config_path,
         )
         self.paper_broker = PaperBroker(
             db=self.db,
@@ -382,13 +402,14 @@ class Orchestrator:
             trade_csv_logger=self.trade_logger,
             data_client=self.data_client,
             project_root=self._project_root,
+            outputs_dir=self._outputs_dir,
             session_id=self.session_id,
             index_quotes_fn=self._fetch_index_quotes,
             etf_quotes_fn=self._fetch_etf_quotes,
         )
         self.mcp_server = TradingMCPServer(self.toolbox, host=host, port=port)
         self.mcp_server.start()
-        self.mcp_server.write_mcp_config(self._project_root)
+        self.mcp_server.write_mcp_config(self._agent_workspace)
 
     def _build_universe(self) -> list[str]:
         if self.data_client:
@@ -575,9 +596,15 @@ class Orchestrator:
             state = None
 
         if state:
-            for h in state.get("holdings", []):
-                sym = h.get("symbol", "")
-                ltp = float(h.get("last_price") or 0)
+            # Monitor BOTH CNC holdings and open MIS positions for price-shock wakeups
+            monitored_items = [
+                (h.get("symbol", ""), float(h.get("last_price") or 0))
+                for h in state.get("holdings", [])
+            ] + [
+                (p.get("symbol", ""), float(p.get("ltp") or 0))
+                for p in state.get("mis_positions", [])
+            ]
+            for sym, ltp in monitored_items:
                 base_px = self._last_reviewed_prices.get(sym, 0)
                 if ltp > 0 and base_px > 0:
                     move_pct = ((ltp - base_px) / base_px) * 100
@@ -692,6 +719,9 @@ class Orchestrator:
                 for h in self.portfolio_state.get_holdings():
                     if h.get("last_price"):
                         self._last_reviewed_prices[h["symbol"]] = float(h["last_price"])
+                for p in self.portfolio_state.get_positions():
+                    if p.get("ltp"):
+                        self._last_reviewed_prices[p["symbol"]] = float(p["ltp"])
             indices = self._fetch_index_quotes()
             nifty = float((indices.get("NSE:NIFTY 50") or {}).get("last_price") or 0)
             if nifty > 0:
@@ -724,27 +754,36 @@ class Orchestrator:
 
             summary = self.performance.get_daily_summary()
             quota = self.quota_guard.check_quota(save_snapshot=True)
+            exp_label = self.config.get("experiment", {}).get("name", "AI Trading Bot")
             msg = (
-                f"EOD Summary — Day {self._get_day_number()}\n"
+                f"{exp_label} — EOD Summary (Day {self._get_day_number()})\n"
                 f"Trades: {summary.get('trades_count', 0)} "
                 f"(W:{summary.get('wins', 0)} L:{summary.get('losses', 0)})\n"
-                f"Day P&L: INR {summary.get('total_pnl', 0):+,.0f}\n"
-                f"Cumulative: INR {summary.get('cumulative_pnl', 0):+,.0f}\n"
-                f"Portfolio: INR {portfolio.get('total_value', 0):,.0f}\n"
+                f"Day Realized Net P&L: INR {summary.get('total_pnl', 0):+,.2f}\n"
+                f"Cumulative Realized P&L: INR {summary.get('cumulative_pnl', 0):+,.2f}\n"
+                f"Portfolio Value: INR {portfolio.get('total_value', 0):,.2f} "
+                f"(Cash: INR {portfolio.get('cash', 0):,.2f})\n"
                 f"Gemini Quota: 5h={quota.five_hour_pct}% | Weekly={quota.weekly_pct}%"
             )
             self.notifier.send_daily_summary(msg)
+            if self.email_notifier:
+                self.email_notifier.send_email(
+                    f"EOD Summary — Day {self._get_day_number()} (INR {summary.get('total_pnl', 0):+,.0f})",
+                    msg,
+                )
             logger.info("EOD review complete")
         except Exception as e:
             logger.error(f"EOD review failed: {e}", exc_info=True)
 
-        # Force-refresh daily candle cache for tomorrow
-        try:
-            if self.warehouse:
-                logger.info("Refreshing daily candle cache for tomorrow...")
-                self.warehouse.warm_universe(force_refresh=True)
-        except Exception as e:
-            logger.warning(f"Universe cache refresh failed (non-critical): {e}")
+        # Force-refresh daily candle cache for tomorrow (owned by primary bot; secondary bots share cache)
+        refresh_eod_cache = bool(self.config.get("data", {}).get("refresh_daily_cache_at_eod", True))
+        if refresh_eod_cache:
+            try:
+                if self.warehouse:
+                    logger.info("Refreshing daily candle cache for tomorrow...")
+                    self.warehouse.warm_universe(force_refresh=True)
+            except Exception as e:
+                logger.warning(f"Universe cache refresh failed (non-critical): {e}")
 
     def run_daily_backup(self):
         backup_dir = self.config.get("backup", {}).get("local_dir", "backups")
@@ -758,7 +797,7 @@ class Orchestrator:
             if not os.path.isabs(db_path):
                 db_path = os.path.join(self._project_root, db_path)
             if os.path.exists(db_path):
-                shutil.copy2(db_path, os.path.join(dest, "trading_bot.db"))
+                shutil.copy2(db_path, os.path.join(dest, os.path.basename(db_path)))
             shutil.copytree(
                 os.path.join(self._project_root, "config"),
                 os.path.join(dest, "config"),
@@ -788,10 +827,18 @@ class Orchestrator:
             id="morning_quota_check", replace_existing=True,
         )
 
-        # 07:45 Pre-Market Research Analyst
+        pipe_cfg = self.config.get("pipeline", {}) or {}
+
+        def _hm(key: str, default: str) -> tuple[int, int]:
+            raw = str(pipe_cfg.get(key, default))
+            parts = raw.split(":")
+            return int(parts[0]), int(parts[1])
+
+        # Pre-Market Research Analyst (default 07:45; staggered for secondary experiments)
+        pm_h, pm_m = _hm("premarket_time_ist", "07:45")
         self._scheduler.add_job(
             self._run_premarket_research,
-            CronTrigger(day_of_week="mon-fri", hour=7, minute=45, timezone="Asia/Kolkata"),
+            CronTrigger(day_of_week="mon-fri", hour=pm_h, minute=pm_m, timezone="Asia/Kolkata"),
             id="premarket_research", replace_existing=True,
         )
 
@@ -848,17 +895,19 @@ class Orchestrator:
             id="eod_order_cleanup", replace_existing=True,
         )
 
-        # 15:40 EOD summary + daily candle cache refresh
+        # EOD summary + optional daily candle cache refresh (default 15:40)
+        eod_h, eod_m = _hm("eod_time_ist", "15:40")
         self._scheduler.add_job(
             self.run_eod_review,
-            CronTrigger(day_of_week="mon-fri", hour=15, minute=40, timezone="Asia/Kolkata"),
+            CronTrigger(day_of_week="mon-fri", hour=eod_h, minute=eod_m, timezone="Asia/Kolkata"),
             id="eod_review", replace_existing=True,
         )
 
-        # 16:00 Autonomous Daily Strategy Review
+        # Autonomous Daily Strategy Review (default 16:00)
+        sd_h, sd_m = _hm("strategy_daily_time_ist", "16:00")
         self._scheduler.add_job(
             self._run_strategy_review_daily,
-            CronTrigger(day_of_week="mon-fri", hour=16, minute=0, timezone="Asia/Kolkata"),
+            CronTrigger(day_of_week="mon-fri", hour=sd_h, minute=sd_m, timezone="Asia/Kolkata"),
             id="strategy_review_daily", replace_existing=True,
         )
 
@@ -869,10 +918,11 @@ class Orchestrator:
             id="daily_backup", replace_existing=True,
         )
 
-        # Saturday 09:00 Autonomous Weekly Strategy Review (gemini-4-neon-xhigh)
+        # Saturday Autonomous Weekly Strategy Review (gemini-4-neon-xhigh, default 09:00)
+        sw_h, sw_m = _hm("strategy_weekly_time_ist", "09:00")
         self._scheduler.add_job(
             self._run_strategy_review_weekly,
-            CronTrigger(day_of_week="sat", hour=9, minute=0, timezone="Asia/Kolkata"),
+            CronTrigger(day_of_week="sat", hour=sw_h, minute=sw_m, timezone="Asia/Kolkata"),
             id="strategy_review_weekly", replace_existing=True,
         )
 

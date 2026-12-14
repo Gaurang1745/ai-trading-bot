@@ -437,6 +437,7 @@ class AgyAgentRunner:
         notifier=None,
         email_notifier=None,
         project_root: Optional[str] = None,
+        agent_workspace: Optional[str] = None,
         session_id: str = "",
         quota_guard=None,
     ):
@@ -451,6 +452,7 @@ class AgyAgentRunner:
         self.project_root = project_root or os.path.dirname(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         )
+        self.agent_workspace = agent_workspace or self.project_root
         agy_cfg = config.get("agy", {})
         self.agy_bin = agy_cfg.get("binary", "agy")
         self.default_model = agy_cfg.get("default_model", "gemini-4-neon-high")
@@ -526,7 +528,7 @@ class AgyAgentRunner:
         """Read `.agents/agents/<role>/agent.md`, strip YAML frontmatter, adapt tool names for Claude."""
         if agent_name in self._role_prompt_cache:
             return self._role_prompt_cache[agent_name]
-        md_path = os.path.join(self.project_root, ".agents", "agents", agent_name, "agent.md")
+        md_path = os.path.join(self.agent_workspace, ".agents", "agents", agent_name, "agent.md")
         body = ""
         if os.path.exists(md_path):
             with open(md_path, "r", encoding="utf-8") as f:
@@ -537,7 +539,7 @@ class AgyAgentRunner:
             else:
                 body = raw.strip()
         if not body:
-            body = f"You are the {agent_name} agent for an Indian equity paper-trading system."
+            body = f"You are the {agent_name} agent for an Indian equity trading desk."
         body += (
             "\n\nTool environment note: Your web research tools are `WebSearch` and `WebFetch`, "
             "and all trading/market/portfolio tools are exposed via the `trading-mcp` MCP server."
@@ -589,7 +591,7 @@ class AgyAgentRunner:
             trigger_reason=trigger_reason,
         )
 
-        claude_mcp_cfg = os.path.join(self.project_root, ".claude", "mcp_config.json")
+        claude_mcp_cfg = os.path.join(self.agent_workspace, ".claude", "mcp_config.json")
         sys_prompt = self._load_claude_system_prompt(agent_name)
         denied_mcp = self._claude_disallowed_tools(agent_name)
 
@@ -635,7 +637,7 @@ class AgyAgentRunner:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                cwd=self.project_root,
+                cwd=self.agent_workspace,
                 env=env,
             )
             timer = threading.Timer(timeout_seconds + 15, self._kill_proc, [proc, f"claude:{agent_name}"])
@@ -705,7 +707,7 @@ class AgyAgentRunner:
                 "deny": deny,
             },
         }
-        tmp_dir = os.path.join(self.project_root, ".agents", ".runtime_settings")
+        tmp_dir = os.path.join(self.agent_workspace, ".agents", ".runtime_settings")
         os.makedirs(tmp_dir, exist_ok=True)
         path = os.path.join(tmp_dir, f"{agent_name}_settings.json")
         with open(path, "w", encoding="utf-8") as f:
@@ -848,7 +850,7 @@ class AgyAgentRunner:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                cwd=self.project_root,
+                cwd=self.agent_workspace,
             )
             timer = threading.Timer(timeout_seconds + 15, self._kill_proc, [proc, agent_name])
             timer.start()
@@ -1213,7 +1215,7 @@ class AgyPersistentSession:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
-            cwd=self.runner.project_root,
+            cwd=self.runner.agent_workspace,
         )
         self._session_date = today
         self._turns_used = 0

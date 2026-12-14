@@ -45,10 +45,23 @@ class DhanDataClient:
     Handles symbol-to-security_id translation internally.
     """
 
-    def __init__(self, client_id: str, access_token: str, notifier=None):
+    def __init__(
+        self,
+        client_id: str,
+        access_token: str,
+        notifier=None,
+        shared_cache_path: Optional[str] = None,
+    ):
         self._client_id = client_id
         self.dhan = self._build_sdk_client(client_id, access_token)
         self.notifier = notifier
+        self._shared_cache = None
+        if shared_cache_path:
+            try:
+                from src.data.shared_market_cache import SharedMarketCache
+                self._shared_cache = SharedMarketCache(shared_cache_path)
+            except Exception as e:
+                logger.warning(f"SharedMarketCache disabled: {e}")
 
         # Rate limiter: Dhan market-feed endpoints are sticky when bursted;
         # 1 req / 2s across all market-feed endpoints avoids "805 too many requests"
@@ -226,18 +239,26 @@ class DhanDataClient:
     def get_quote(self, instruments: list[str]) -> dict:
         """
         Get OHLC quotes for instruments (LTP + open/high/low/close + volume).
-        Uses Dhan's ohlc_data endpoint — not the heavier quote_data (depth)
-        endpoint, which may require a higher subscription tier.
-        instruments: list of "EXCHANGE:SYMBOL" strings, e.g. ["NSE:RELIANCE"]
-        Returns: {"NSE:RELIANCE": {"last_price": ..., "ohlc": {...}, "volume": ...}}
+        Uses SharedMarketCache (15s TTL) across co-located processes so multiple
+        experiments fetch live Dhan quotes ONCE and share them cleanly.
         """
-        self._ensure_mapping(instruments)
+        result: dict[str, dict] = {}
+        missing = list(instruments)
+        if self._shared_cache is not None and instruments:
+            cached = self._shared_cache.get_quotes(instruments, require_ohlc=True)
+            if cached:
+                result.update(cached)
+                missing = [k for k in instruments if k not in cached]
+                if not missing:
+                    return result
+
+        self._ensure_mapping(missing)
 
         # Group by proper Dhan segment (NSE_EQ / IDX_I / NSE_CURRENCY / ...)
         seg_groups: dict[str, list[int]] = {}
         key_by_secid: dict[int, str] = {}
 
-        for key in instruments:
+        for key in missing:
             info = self._resolve(key)
             if not info:
                 continue
@@ -246,17 +267,17 @@ class DhanDataClient:
             key_by_secid[sec_id] = key
 
         if not seg_groups:
-            return {}
+            return result
 
         resp = self._call_market_feed("ohlc_data", seg_groups)
 
         if resp.get("status") != "success":
             logger.error(f"Dhan ohlc_data failed: {resp.get('remarks', '')}")
-            return {}
+            return result
 
         # Dhan wraps: {"status": "success", "data": {"data": {"NSE_EQ": {...}}, "status": "success"}}
         inner = resp.get("data", {}).get("data", {})
-        result = {}
+        fetched: dict[str, dict] = {}
 
         for segment, sec_data in inner.items():
             if not isinstance(sec_data, dict):
@@ -269,7 +290,7 @@ class DhanDataClient:
                 key = key_by_secid.get(sec_id, "")
                 if not key:
                     continue
-                result[key] = {
+                fetched[key] = {
                     "last_price": quote.get("last_price", 0),
                     "ohlc": quote.get("ohlc", {}),
                     "volume": quote.get("volume", 0),
@@ -277,19 +298,35 @@ class DhanDataClient:
                     "net_change": quote.get("net_change", 0),
                 }
 
+        if fetched and self._shared_cache is not None:
+            self._shared_cache.put_quotes(fetched, has_ohlc=True)
+        result.update(fetched)
         return result
 
     def get_ltp(self, instruments: list[str]) -> dict:
         """
         Get last traded prices (lighter than full quote).
-        Returns: {"NSE:RELIANCE": {"last_price": 2500.0}}
+        Uses SharedMarketCache (10s TTL) across co-located processes.
         """
-        self._ensure_mapping(instruments)
+        result: dict[str, dict] = {}
+        missing = list(instruments)
+        if self._shared_cache is not None and instruments:
+            cached = self._shared_cache.get_quotes(
+                instruments, require_ohlc=False, ttl_sec=self._shared_cache.ltp_ttl_sec
+            )
+            if cached:
+                for k, v in cached.items():
+                    result[k] = {"last_price": v.get("last_price", 0)}
+                missing = [k for k in instruments if k not in result]
+                if not missing:
+                    return result
+
+        self._ensure_mapping(missing)
 
         seg_groups: dict[str, list[int]] = {}
         key_by_secid: dict[int, str] = {}
 
-        for key in instruments:
+        for key in missing:
             info = self._resolve(key)
             if not info:
                 continue
@@ -298,16 +335,16 @@ class DhanDataClient:
             key_by_secid[sec_id] = key
 
         if not seg_groups:
-            return {}
+            return result
 
         resp = self._call_market_feed("ticker_data", seg_groups)
 
         if resp.get("status") != "success":
             logger.error(f"Dhan ticker_data failed: {resp.get('remarks', '')}")
-            return {}
+            return result
 
         inner = resp.get("data", {}).get("data", {})
-        result = {}
+        fetched: dict[str, dict] = {}
 
         for segment, sec_data in inner.items():
             if not isinstance(sec_data, dict):
@@ -320,8 +357,11 @@ class DhanDataClient:
                 key = key_by_secid.get(sec_id, "")
                 if not key:
                     continue
-                result[key] = {"last_price": quote.get("last_price", 0)}
+                fetched[key] = {"last_price": quote.get("last_price", 0)}
 
+        if fetched and self._shared_cache is not None:
+            self._shared_cache.put_quotes(fetched, has_ohlc=False)
+        result.update(fetched)
         return result
 
     # ─── HISTORICAL DATA ───
@@ -368,9 +408,12 @@ class DhanDataClient:
     def get_index_prev_close(self, key: str) -> float:
         """
         Get yesterday's close for an index like 'NSE:NIFTY 50'.
-        Fetches a few days of daily candles via IDX_I segment.
-        Returns 0 on any failure.
+        Uses SharedMarketCache (daily TTL) so multiple bots fetch once per day.
         """
+        if self._shared_cache is not None:
+            cached = self._shared_cache.get_index_prev_close(key)
+            if cached > 0:
+                return cached
         info = self._resolve(key)
         if not info:
             return 0.0
@@ -389,11 +432,14 @@ class DhanDataClient:
             from datetime import date as _d
             last = candles[-1]
             last_date = last["date"].date() if hasattr(last["date"], "date") else None
+            val = 0.0
             if last_date is not None and last_date < _d.today():
-                return float(last["close"])
-            if len(candles) >= 2:
-                return float(candles[-2]["close"])
-            return 0.0
+                val = float(last["close"])
+            elif len(candles) >= 2:
+                val = float(candles[-2]["close"])
+            if val > 0 and self._shared_cache is not None:
+                self._shared_cache.put_index_prev_close(key, val)
+            return val
         except Exception as e:
             logger.warning(f"get_index_prev_close failed for {key}: {e}")
             return 0.0
@@ -401,7 +447,12 @@ class DhanDataClient:
     def _fetch_intraday(
         self, security_id: str, from_date: datetime, to_date: datetime, interval: int
     ) -> list[dict]:
-        """Fetch intraday candles from Dhan."""
+        """Fetch intraday candles from Dhan (shared 60s cross-process cache)."""
+        td = to_date.strftime("%Y-%m-%d")
+        if self._shared_cache is not None:
+            cached = self._shared_cache.get_intraday_candles(security_id, interval, td)
+            if cached is not None:
+                return cached
         self._limiter.wait()
         resp = self._retry(lambda: self.dhan.intraday_minute_data(
             security_id=security_id,
@@ -411,8 +462,10 @@ class DhanDataClient:
             to_date=to_date.strftime("%Y-%m-%d %H:%M:%S"),
             interval=interval,
         ))
-
-        return self._parse_candle_response(resp)
+        candles = self._parse_candle_response(resp)
+        if candles and self._shared_cache is not None:
+            self._shared_cache.put_intraday_candles(security_id, interval, candles, td)
+        return candles
 
     def _parse_candle_response(self, resp: dict) -> list[dict]:
         """

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { queryAll, queryOne } from "@/lib/db";
+import { getExperimentFromRequest, queryAll, queryOne } from "@/lib/db";
 import type { ActivePosition, PositionThesis, UpcomingEvent } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -42,13 +42,16 @@ function safeParse<T>(raw: string | null): T[] {
   }
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
+    const exp = getExperimentFromRequest(request);
     const snap = queryOne<SnapshotRow>(
       `SELECT timestamp, holdings_json, positions_json
        FROM portfolio_snapshots
        WHERE mode = 'PAPER'
-       ORDER BY timestamp DESC LIMIT 1`
+       ORDER BY timestamp DESC LIMIT 1`,
+      [],
+      exp
     );
 
     const holdings = safeParse<HoldingJson>(snap?.holdings_json ?? null);
@@ -72,7 +75,9 @@ export async function GET() {
          FROM trades
          WHERE transaction_type = 'BUY' AND status = 'COMPLETE'
            AND mode = 'PAPER'
-         ORDER BY timestamp DESC`
+         ORDER BY timestamp DESC`,
+        [],
+        exp
       );
       for (const t of trades) {
         const k = `${t.symbol}|${t.exchange}`;
@@ -90,7 +95,9 @@ export async function GET() {
     const eventsBySymbol = new Map<string, UpcomingEvent[]>();
     try {
       const theses = queryAll<PositionThesis>(
-        `SELECT * FROM position_theses WHERE status = 'ACTIVE' ORDER BY updated_at DESC`
+        `SELECT * FROM position_theses WHERE status = 'ACTIVE' ORDER BY updated_at DESC`,
+        [],
+        exp
       );
       for (const t of theses) {
         if (!thesisBySymbol.has(t.symbol)) thesisBySymbol.set(t.symbol, t);
@@ -99,7 +106,8 @@ export async function GET() {
       const events = queryAll<UpcomingEvent>(
         `SELECT symbol, event_type, event_date, details, source
          FROM upcoming_events WHERE event_date >= ? ORDER BY event_date ASC`,
-        [todayIso]
+        [todayIso],
+        exp
       );
       for (const ev of events) {
         const list = eventsBySymbol.get(ev.symbol) ?? [];

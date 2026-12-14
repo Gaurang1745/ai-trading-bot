@@ -1,13 +1,9 @@
 import { NextResponse } from "next/server";
 import fs from "fs";
-import path from "path";
+import { getExperimentConfig, getExperimentFromRequest } from "@/lib/db";
 import type { PlaybookRule } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
-
-const BOT_ROOT =
-  process.env.TRADING_BOT_ROOT ||
-  path.resolve(__dirname, "../../../../../ai-trading-bot");
 
 function stripQuotes(s: string): string {
   const t = s.trim();
@@ -97,10 +93,11 @@ function parseRiskYaml(raw: string): {
   return { overrides, expires_at };
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
-    const playbookPath = path.join(BOT_ROOT, "config", "playbook.yaml");
-    const riskPath = path.join(BOT_ROOT, "src", "agents", "risk_config.yaml");
+    const cfg = getExperimentConfig(getExperimentFromRequest(request));
+    const playbookPath = cfg.playbookPath;
+    const riskPath = cfg.riskConfigPath;
 
     const pb = fs.existsSync(playbookPath)
       ? parsePlaybookYaml(fs.readFileSync(playbookPath, "utf-8"))

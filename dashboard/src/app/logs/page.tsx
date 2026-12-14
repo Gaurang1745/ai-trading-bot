@@ -58,9 +58,32 @@ type TrajectoryDetail = TrajectorySummary & {
 type Tab = "trajectories" | "ai" | "agents";
 
 export default function LogsBrowser() {
+  const [exp, setExp] = useState<"swing" | "intraday">("swing");
   const [tab, setTab] = useState<Tab>("trajectories");
   const [dates, setDates] = useState<string[]>([]);
   const [date, setDate] = useState<string>("");
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("exp") === "intraday") {
+      setExp("intraday");
+    }
+  }, []);
+
+  const selectExp = (next: "swing" | "intraday") => {
+    setExp(next);
+    setDate("");
+    setSelectedTraj("");
+    setTrajDetail(null);
+    setSelectedCall("");
+    setCallFiles({});
+    setActiveFile("");
+    setSelectedAgentFile("");
+    setAgentFileContent("");
+    const url = new URL(window.location.href);
+    url.searchParams.set("exp", next);
+    window.history.replaceState({}, "", url.toString());
+  };
 
   // Trajectories
   const [trajectories, setTrajectories] = useState<TrajectorySummary[]>([]);
@@ -92,52 +115,57 @@ export default function LogsBrowser() {
     setAgentFileContent("");
   };
 
-  // Load dates whenever tab changes
+  // Load dates whenever tab or experiment changes
   useEffect(() => {
-    const url =
+    const base =
       tab === "trajectories"
         ? "/api/trajectories"
         : tab === "ai"
           ? "/api/ai-logs"
           : "/api/agent-outputs";
-    fetch(url)
+    fetch(`${base}?exp=${exp}`)
       .then((r) => r.json())
       .then((d: string[]) => {
         setDates(Array.isArray(d) ? d : []);
         setDate(Array.isArray(d) && d.length > 0 ? d[0] : "");
       });
-  }, [tab]);
+  }, [tab, exp]);
 
   // Load entries for selected date
   useEffect(() => {
-    if (!date) return;
+    if (!date) {
+      setTrajectories([]);
+      setCalls([]);
+      setAgentFiles([]);
+      return;
+    }
     if (tab === "trajectories") {
-      fetch(`/api/trajectories?date=${date}`)
+      fetch(`/api/trajectories?exp=${exp}&date=${date}`)
         .then((r) => r.json())
         .then((d: TrajectorySummary[]) => setTrajectories(Array.isArray(d) ? d : []));
     } else if (tab === "ai") {
-      fetch(`/api/ai-logs?date=${date}`)
+      fetch(`/api/ai-logs?exp=${exp}&date=${date}`)
         .then((r) => r.json())
         .then((d: CallEntry[]) => setCalls(Array.isArray(d) ? d : []));
     } else {
-      fetch(`/api/agent-outputs?date=${date}`)
+      fetch(`/api/agent-outputs?exp=${exp}&date=${date}`)
         .then((r) => r.json())
         .then((d: string[]) => setAgentFiles(Array.isArray(d) ? d : []));
     }
-  }, [date, tab]);
+  }, [date, tab, exp]);
 
   // Load single trajectory detail
   useEffect(() => {
     if (tab !== "trajectories" || !date || !selectedTraj) return;
-    fetch(`/api/trajectories?date=${date}&file=${encodeURIComponent(selectedTraj)}`)
+    fetch(`/api/trajectories?exp=${exp}&date=${date}&file=${encodeURIComponent(selectedTraj)}`)
       .then((r) => r.json())
       .then((d: TrajectoryDetail) => setTrajDetail(d));
-  }, [selectedTraj, date, tab]);
+  }, [selectedTraj, date, tab, exp]);
 
   // Load AI call files
   useEffect(() => {
     if (tab !== "ai" || !date || !selectedCall) return;
-    fetch(`/api/ai-logs?date=${date}&call=${encodeURIComponent(selectedCall)}`)
+    fetch(`/api/ai-logs?exp=${exp}&date=${date}&call=${encodeURIComponent(selectedCall)}`)
       .then((r) => r.json())
       .then((d: Record<string, string>) => {
         setCallFiles(d);
@@ -145,13 +173,13 @@ export default function LogsBrowser() {
         if (keys.includes("metadata.json")) setActiveFile("metadata.json");
         else if (keys.length) setActiveFile(keys[0]);
       });
-  }, [selectedCall, date, tab]);
+  }, [selectedCall, date, tab, exp]);
 
   // Load agent output file
   useEffect(() => {
     if (tab !== "agents" || !date || !selectedAgentFile) return;
     fetch(
-      `/api/agent-outputs?date=${date}&file=${encodeURIComponent(selectedAgentFile)}`
+      `/api/agent-outputs?exp=${exp}&date=${date}&file=${encodeURIComponent(selectedAgentFile)}`
     ).then(async (r) => {
       const ct = r.headers.get("content-type") || "";
       if (ct.includes("application/json")) {
@@ -161,7 +189,7 @@ export default function LogsBrowser() {
         setAgentFileContent(await r.text());
       }
     });
-  }, [selectedAgentFile, date, tab]);
+  }, [selectedAgentFile, date, tab, exp]);
 
   const formatMeta = (m: CallEntry["metadata"]) => {
     if (!m) return "";
@@ -175,7 +203,7 @@ export default function LogsBrowser() {
   return (
     <main style={{ maxWidth: 1200, margin: "0 auto", padding: "2rem 1rem" }}>
       <header style={{ marginBottom: "1.5rem" }}>
-        <Link href="/" style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
+        <Link href={`/?exp=${exp}`} style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
           ← Back to dashboard
         </Link>
         <h1 style={{ fontSize: "1.8rem", fontWeight: 700, marginTop: "0.5rem" }}>
@@ -184,6 +212,14 @@ export default function LogsBrowser() {
         <p style={{ color: "var(--muted)", fontSize: "0.9rem" }}>
           Inspect step-by-step MCP tool calls, web searches, AI calls, and agent output files
         </p>
+        <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.75rem" }}>
+          <TabBtn active={exp === "swing"} onClick={() => selectExp("swing")}>
+            Exp 2A: Swing + MIS
+          </TabBtn>
+          <TabBtn active={exp === "intraday"} onClick={() => selectExp("intraday")}>
+            Exp 2B: Pure Intraday 5×
+          </TabBtn>
+        </div>
       </header>
 
       {/* Tab switcher */}

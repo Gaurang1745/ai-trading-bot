@@ -47,12 +47,14 @@ class EmailNotifier:
         from_email: str = "",
         to_email: str = "",
         use_tls: bool = True,
+        subject_prefix: str = "",
     ):
         self.smtp_host = smtp_host
         self.smtp_port = int(smtp_port or 587)
         self.smtp_user = smtp_user
         self.smtp_password = smtp_password
         self.from_email = from_email or smtp_user
+        self.subject_prefix = (subject_prefix or "").strip()
         allowed, dropped = filter_recipients(to_email)
         if dropped:
             logger.warning(f"EmailNotifier: dropping non-allowlisted recipient(s): {dropped}")
@@ -76,8 +78,12 @@ class EmailNotifier:
             logger.error(f"Refusing to send '{subject}': non-allowlisted recipients {dropped}")
             return False
 
+        final_subject = subject
+        if self.subject_prefix and not subject.startswith(self.subject_prefix):
+            final_subject = f"{self.subject_prefix} {subject}"
+
         msg = EmailMessage()
-        msg["Subject"] = subject
+        msg["Subject"] = final_subject
         msg["From"] = self.from_email
         msg["To"] = ", ".join(recipients)
         msg.set_content(body)
@@ -124,6 +130,12 @@ def create_email_notifier(config: dict) -> EmailNotifier:
     to_addr = _resolve(email_cfg.get("to_email"), "ALERT_EMAIL_TO")
     use_tls = bool(email_cfg.get("use_tls", True))
 
+    subject_prefix = str(
+        config.get("experiment", {}).get("email_tag")
+        or email_cfg.get("subject_prefix")
+        or ""
+    ).strip()
+
     return EmailNotifier(
         smtp_host=host,
         smtp_port=port,
@@ -132,4 +144,5 @@ def create_email_notifier(config: dict) -> EmailNotifier:
         from_email=from_addr,
         to_email=to_addr,
         use_tls=use_tls,
+        subject_prefix=subject_prefix,
     )

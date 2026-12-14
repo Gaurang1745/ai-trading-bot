@@ -71,7 +71,23 @@ function SideTag({ side }: { side: string }) {
   );
 }
 
+type ExperimentSummary = {
+  id: "swing" | "intraday";
+  name: string;
+  shortName: string;
+  subtitle: string;
+  available: boolean;
+  portfolio_value: number;
+  cash: number;
+  total_pnl: number;
+  day_pnl: number;
+  trades_today: number;
+  open_count: number;
+};
+
 export default function Dashboard() {
+  const [exp, setExp] = useState<"swing" | "intraday">("swing");
+  const [experiments, setExperiments] = useState<ExperimentSummary[]>([]);
   const [summary, setSummary] = useState<SummaryStats | null>(null);
   const [trades, setTrades] = useState<Trade[]>([]);
   const [tradeHistory, setTradeHistory] = useState<Trade[]>([]);
@@ -86,21 +102,40 @@ export default function Dashboard() {
   const [lastRefresh, setLastRefresh] = useState<string>("");
   const [error, setError] = useState<string>("");
 
-  const refresh = async () => {
+  // Read initial ?exp= query param on mount
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("exp") === "intraday") {
+      setExp("intraday");
+    }
+  }, []);
+
+  const selectExp = (next: "swing" | "intraday") => {
+    setExp(next);
+    setExpandedSymbol(null);
+    const url = new URL(window.location.href);
+    url.searchParams.set("exp", next);
+    window.history.replaceState({}, "", url.toString());
+  };
+
+  const refresh = async (activeExp: "swing" | "intraday" = exp) => {
+    const q = `?exp=${activeExp}`;
     try {
-      const [sumRes, trRes, agRes, llmRes, perfRes, posRes, histRes, quotaRes, pbRes] =
+      const [expRes, sumRes, trRes, agRes, llmRes, perfRes, posRes, histRes, quotaRes, pbRes] =
         await Promise.all([
-          fetch("/api/summary"),
-          fetch("/api/trades"),
-          fetch("/api/agents"),
-          fetch("/api/llm-calls"),
-          fetch("/api/performance"),
-          fetch("/api/positions"),
-          fetch("/api/trade-history"),
-          fetch("/api/quota"),
-          fetch("/api/playbook"),
+          fetch("/api/experiments"),
+          fetch(`/api/summary${q}`),
+          fetch(`/api/trades${q}`),
+          fetch(`/api/agents${q}`),
+          fetch(`/api/llm-calls${q}`),
+          fetch(`/api/performance${q}`),
+          fetch(`/api/positions${q}`),
+          fetch(`/api/trade-history${q}`),
+          fetch(`/api/quota${q}`),
+          fetch(`/api/playbook${q}`),
         ]);
 
+      if (expRes.ok) setExperiments(await expRes.json());
       if (sumRes.ok) setSummary(await sumRes.json());
       if (trRes.ok) setTrades(await trRes.json());
       if (agRes.ok) setAgents(await agRes.json());
@@ -113,8 +148,8 @@ export default function Dashboard() {
       }
       if (histRes.ok) setTradeHistory(await histRes.json());
       if (quotaRes.ok) {
-        const q = await quotaRes.json();
-        setQuota(q.latest ?? null);
+        const qData = await quotaRes.json();
+        setQuota(qData.latest ?? null);
       }
       if (pbRes.ok) setPlaybook(await pbRes.json());
 
@@ -127,16 +162,16 @@ export default function Dashboard() {
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      void refresh();
+      void refresh(exp);
     }, 0);
     const interval = setInterval(() => {
-      void refresh();
+      void refresh(exp);
     }, 15000);
     return () => {
       clearTimeout(timer);
       clearInterval(interval);
     };
-  }, []);
+  }, [exp]);
 
   const isMarketOpen = (() => {
     const now = new Date();
@@ -169,10 +204,116 @@ export default function Dashboard() {
           />
           {isMarketOpen ? "MARKET OPEN" : "MARKET CLOSED"} &nbsp;&middot;&nbsp;
           Last refresh: {lastRefresh || "loading..."} &nbsp;&middot;&nbsp;
-          <Link href="/logs" style={{ color: "var(--foreground)", textDecoration: "underline" }}>
+          <Link href={`/logs?exp=${exp}`} style={{ color: "var(--foreground)", textDecoration: "underline" }}>
             Browse Trajectories &amp; AI Logs →
           </Link>
         </p>
+
+        {/* Multi-Experiment Switcher */}
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: "0.75rem",
+            marginTop: "1rem",
+          }}
+        >
+          {(experiments.length > 0
+            ? experiments
+            : [
+                {
+                  id: "swing" as const,
+                  name: "Exp 2A: Hybrid Swing + MIS",
+                  shortName: "Swing + MIS",
+                  subtitle: "CNC Swings (1–30d) + 5× MIS · 45m cadence",
+                  available: true,
+                  portfolio_value: summary?.portfolio_value ?? 1000000,
+                  cash: summary?.cash ?? 0,
+                  total_pnl: summary?.total_pnl ?? 0,
+                  day_pnl: summary?.day_pnl ?? 0,
+                  trades_today: summary?.trades_today ?? 0,
+                  open_count: (summary?.holdings_count ?? 0) + (summary?.positions_count ?? 0),
+                },
+                {
+                  id: "intraday" as const,
+                  name: "Exp 2B: Pure Intraday 5×",
+                  shortName: "Pure Intraday 5×",
+                  subtitle: "MIS Only (5× Margin, Flat by 15:00) · 25–30m cadence",
+                  available: false,
+                  portfolio_value: 1000000,
+                  cash: 1000000,
+                  total_pnl: 0,
+                  day_pnl: 0,
+                  trades_today: 0,
+                  open_count: 0,
+                },
+              ]
+          ).map((item) => {
+            const active = exp === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => selectExp(item.id)}
+                style={{
+                  flex: "1 1 260px",
+                  textAlign: "left",
+                  padding: "0.75rem 1rem",
+                  borderRadius: 8,
+                  border: active
+                    ? "2px solid var(--foreground)"
+                    : "1px solid var(--border)",
+                  background: active ? "var(--card-bg)" : "transparent",
+                  cursor: "pointer",
+                  opacity: active ? 1 : 0.78,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "baseline",
+                    gap: "0.5rem",
+                  }}
+                >
+                  <strong style={{ fontSize: "0.95rem" }}>{item.name}</strong>
+                  <span
+                    style={{
+                      fontSize: "0.85rem",
+                      fontWeight: 600,
+                      color: pnlColor(item.total_pnl),
+                    }}
+                  >
+                    {item.total_pnl >= 0 ? "+" : ""}
+                    {formatINR(item.total_pnl)}
+                  </span>
+                </div>
+                <div
+                  style={{
+                    fontSize: "0.78rem",
+                    color: "var(--muted)",
+                    marginTop: "0.25rem",
+                  }}
+                >
+                  {item.subtitle}
+                </div>
+                <div
+                  style={{
+                    fontSize: "0.78rem",
+                    marginTop: "0.35rem",
+                    display: "flex",
+                    gap: "0.75rem",
+                  }}
+                >
+                  <span>Eq: {formatINR(item.portfolio_value)}</span>
+                  <span>Open: {item.open_count}</span>
+                  <span>Today: {item.trades_today}</span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
         {error && (
           <p style={{ color: "var(--negative)", fontSize: "0.8rem" }}>{error}</p>
         )}

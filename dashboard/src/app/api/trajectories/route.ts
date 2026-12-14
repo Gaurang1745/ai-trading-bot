@@ -1,12 +1,9 @@
 import { NextResponse } from "next/server";
 import fs from "fs";
 import path from "path";
+import { getExperimentConfig, getExperimentFromRequest } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
-
-const LOG_ROOT =
-  process.env.TRADING_LOG_PATH ||
-  path.resolve(__dirname, "../../../../../ai-trading-bot/logs");
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -21,6 +18,7 @@ function isSafeName(s: string): boolean {
  */
 export async function GET(request: Request) {
   try {
+    const LOG_ROOT = getExperimentConfig(getExperimentFromRequest(request)).logRoot;
     const { searchParams } = new URL(request.url);
     const date = searchParams.get("date");
     const file = searchParams.get("file");

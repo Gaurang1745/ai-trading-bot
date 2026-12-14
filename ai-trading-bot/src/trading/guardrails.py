@@ -66,6 +66,9 @@ class GuardrailEngine:
         trading = config.get("trading", {})
         risk = config.get("risk", {})
 
+        self._allowed_products = {
+            str(p).upper().strip() for p in (trading.get("products") or ["CNC", "MIS"])
+        } or {"CNC", "MIS"}
         self._max_position_pct = trading.get("max_position_pct", 0.20)
         self._max_mis_position_pct = trading.get("max_mis_position_pct", 0.30)
         self._max_mis_gross_pct = trading.get("max_mis_gross_pct", 0.60)
@@ -89,6 +92,8 @@ class GuardrailEngine:
         self._max_ltp_deviation_pct = risk.get("max_ltp_deviation_pct", 0.05)
         self._min_trail_gap_pct = risk.get("min_trail_gap_pct", 0.01)
         self._min_mis_trail_gap_pct = risk.get("min_mis_trail_gap_pct", 0.005)
+        self._min_modify_delta_pct = float(risk.get("min_modify_delta_pct", 0.005))
+        self._allow_same_session_reentry = bool(risk.get("allow_same_session_reentry", False))
         self._event_trade_max_pct = risk.get("event_trade_max_pct", 0.05)
         self._event_trade_min_confidence = risk.get("event_trade_min_confidence", 0.70)
         self._duplicate_window = config.get("resilience", {}).get(
@@ -245,9 +250,9 @@ class GuardrailEngine:
                 ) or (
                     side == "SELL" and current_sl > entry and new_sl <= entry
                 )
-                if 0 < delta_pct < 0.005 and not moving_to_breakeven:
+                if 0 < delta_pct < self._min_modify_delta_pct and not moving_to_breakeven:
                     errors.append(
-                        f"BLOCKED: Micro-MODIFY on {symbol} ({delta_pct*100:.2f}% SL change < 0.5% minimum)"
+                        f"BLOCKED: Micro-MODIFY on {symbol} ({delta_pct*100:.2f}% SL change < {self._min_modify_delta_pct*100:.2f}% minimum)"
                     )
 
         # Target sanity
@@ -408,6 +413,11 @@ class GuardrailEngine:
         if product not in ("CNC", "MIS"):
             errors.append(
                 f"BLOCKED: Product must be CNC or MIS. Got: {product}"
+            )
+        elif product not in self._allowed_products:
+            allowed_str = "/".join(sorted(self._allowed_products))
+            errors.append(
+                f"BLOCKED: Product {product} is not permitted on this desk (allowed: {allowed_str})"
             )
 
         # ─── SYMBOL VALIDATION ───
@@ -678,7 +688,11 @@ class GuardrailEngine:
                             )
 
             # ─── SAME-SESSION ROUND-TRIP COOLDOWN ───
-            if tx_type == "BUY" and hasattr(self.portfolio, "get_recent_exit"):
+            if (
+                not self._allow_same_session_reentry
+                and tx_type == "BUY"
+                and hasattr(self.portfolio, "get_recent_exit")
+            ):
                 recent_exit = self.portfolio.get_recent_exit(symbol, lookback_days=7)
                 if isinstance(recent_exit, dict):
                     exit_ts = str(recent_exit.get("timestamp", ""))

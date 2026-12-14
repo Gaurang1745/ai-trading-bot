@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
-import { queryOne, queryAll } from "@/lib/db";
+import { getExperimentFromRequest, queryOne, queryAll } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
+    const exp = getExperimentFromRequest(request);
     const today = new Date().toISOString().split("T")[0];
 
     // Latest mark-to-market snapshot (written every market-pulse cycle + EOD).
@@ -18,16 +19,22 @@ export async function GET() {
       `SELECT total_value, cash_available, cumulative_pnl, timestamp
        FROM portfolio_snapshots
        WHERE mode = 'PAPER'
-       ORDER BY timestamp DESC LIMIT 1`
+       ORDER BY timestamp DESC LIMIT 1`,
+      [],
+      exp
     );
 
     // Fallback path if no snapshot exists yet (fresh DB / bot hasn't run a cycle).
     const cashRow = queryOne<{ balance: number }>(
-      "SELECT balance FROM paper_cash WHERE id = 1"
+      "SELECT balance FROM paper_cash WHERE id = 1",
+      [],
+      exp
     );
-    const cashFallback = cashRow?.balance ?? 0;
+    const cashFallback = cashRow?.balance ?? 1000000;
     const holdings = queryAll<{ quantity: number; avg_price: number }>(
-      "SELECT quantity, avg_price FROM paper_holdings WHERE quantity > 0"
+      "SELECT quantity, avg_price FROM paper_holdings WHERE quantity > 0",
+      [],
+      exp
     );
     const holdingsCostBasis = holdings.reduce(
       (sum, h) => sum + h.quantity * h.avg_price,
@@ -39,7 +46,9 @@ export async function GET() {
 
     // Positions count
     const positions = queryAll(
-      "SELECT * FROM paper_positions WHERE quantity != 0"
+      "SELECT * FROM paper_positions WHERE quantity != 0",
+      [],
+      exp
     );
 
     // Today's trades
@@ -49,7 +58,8 @@ export async function GET() {
               SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) as losses,
               COALESCE(SUM(pnl), 0) as pnl
        FROM trades WHERE DATE(timestamp) = ? AND mode = 'PAPER' AND status = 'COMPLETE'`,
-      [today]
+      [today],
+      exp
     );
 
     // AI cost today
@@ -58,7 +68,8 @@ export async function GET() {
         input_cost_usd + output_cost_usd +
         COALESCE(cache_read_cost_usd, 0) + COALESCE(cache_creation_cost_usd, 0)
       ), 0) as total FROM llm_calls WHERE date = ?`,
-      [today]
+      [today],
+      exp
     );
 
     // AI cost to date (all-time across every llm_calls row, all models)
@@ -66,13 +77,17 @@ export async function GET() {
       `SELECT COALESCE(SUM(
         input_cost_usd + output_cost_usd +
         COALESCE(cache_read_cost_usd, 0) + COALESCE(cache_creation_cost_usd, 0)
-      ), 0) as total FROM llm_calls`
+      ), 0) as total FROM llm_calls`,
+      [],
+      exp
     );
 
     // All-time realized P&L (sum of every closed paper trade with a recorded P&L).
     const realizedRow = queryOne<{ total: number }>(
       `SELECT COALESCE(SUM(pnl), 0) as total FROM trades
-       WHERE mode = 'PAPER' AND status = 'COMPLETE' AND pnl IS NOT NULL`
+       WHERE mode = 'PAPER' AND status = 'COMPLETE' AND pnl IS NOT NULL`,
+      [],
+      exp
     );
     const totalRealized = realizedRow?.total ?? 0;
     // cumulative_pnl (from snapshot) = total_value - starting_capital

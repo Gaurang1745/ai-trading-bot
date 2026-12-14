@@ -50,6 +50,18 @@ class DeepDiveAssembler:
         if pack is None or pack.daily_df is None:
             return None
 
+        intraday_analytics = {}
+        try:
+            avg_vol = float(pack.volume_stats.get("avg_volume_20d", 0) or 0)
+            intraday_analytics = self.warehouse.indicator_engine.compute_intraday_analytics(
+                pack.intraday_df,
+                daily_df=pack.daily_df,
+                ltp=pack.ltp,
+                avg_daily_vol=avg_vol,
+            )
+        except Exception as e:
+            logger.debug(f"Intraday analytics failed for {symbol}: {e}")
+
         result = {
             "symbol": symbol,
             "exchange": pack.exchange,
@@ -60,12 +72,13 @@ class DeepDiveAssembler:
             # Daily candles (last N sessions)
             "daily_candles": self._format_daily_candles(pack),
 
-            # Intraday candles
+            # Intraday 5-min candles (latest 24 bars = 2h) + full intraday analytics (VWAP bands, ORB, CPR, 5m/15m indicators)
             "intraday_candles": self._format_intraday_candles(pack),
+            "intraday_analytics": intraday_analytics,
 
             # Technical indicators
             "indicators": pack.indicators,
-            "vwap": pack.vwap,
+            "vwap": pack.vwap or (intraday_analytics.get("vwap_bands") or {}).get("vwap"),
 
             # Key levels
             "levels": pack.levels,
@@ -125,12 +138,12 @@ class DeepDiveAssembler:
         return candles
 
     def _format_intraday_candles(self, pack: StockDataPack) -> list[dict]:
-        """Format today's intraday candles for the prompt."""
+        """Format latest 24 five-minute intraday candles (2h window) for lean tool context."""
         if pack.intraday_df is None or pack.intraday_df.empty:
             return []
 
         candles = []
-        for _, row in pack.intraday_df.iterrows():
+        for _, row in pack.intraday_df.tail(24).iterrows():
             candles.append({
                 "time": str(row["date"])[11:16],  # HH:MM
                 "open": round(float(row["open"]), 2),

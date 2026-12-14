@@ -1,0 +1,215 @@
+# AI Trading Bot — Experiment 2B: Pure Intraday Desk (MIS-Only, 5x Leverage)
+# Isolated state/DB/playbook/MCP (:8766), shared Dhan market data cache,
+# staggered schedule, light capital-survival guardrails, zero hardcoded algos.
+
+experiment:
+  id: "intraday"
+  name: "Exp 2B: Pure Intraday 5x"
+  email_tag: "[Intraday-5x]"
+  start_date: "2026-12-15"
+  duration_days: 180
+  starting_capital: 1000000  # ₹10 lakh (5x MIS leverage -> up to ₹50L gross buying power)
+
+paths:
+  playbook: "config/playbook_intraday.yaml"
+  risk_config: "src/agents/risk_config_intraday.yaml"
+  agent_workspace: "runtime/intraday"
+  outputs_dir: "src/agents/outputs_intraday"
+
+data:
+  shared_cache_path: "data/shared_market_cache.db"
+  refresh_daily_cache_at_eod: false   # Shared daily parquet cache refreshed once by primary bot
+
+trading:
+  mode: "PAPER"
+  exchanges: ["NSE", "BSE"]
+  products: ["MIS"]                   # Pure intraday desk (MIS only; flat every day by 15:00)
+  max_position_pct: 0.50
+  max_mis_position_pct: 0.50          # Up to 50% (₹5L) notional per trade (₹1L margin @ 5x)
+  max_mis_gross_pct: 2.00             # Up to 200% (₹20L) concurrent gross intraday notional (₹4L margin)
+  mis_leverage: 5.0                   # SEBI/Dhan 5x intraday equity MIS leverage (20% margin)
+  max_sector_pct: 0.60                # Generous intraday sector ceiling
+  max_deployed_pct: 0.95
+  min_cash_buffer_pct: 0.05
+  min_mis_cash_buffer_pct: 0.05       # Keep ₹50k free cash buffer for intraday MTM swings
+  max_cnc_hold_days: 1
+  unwind_phase_days: 1
+  min_stock_price: 20
+  min_daily_volume_cr: 2.0
+  no_new_mis_after: "14:30"
+  mis_squareoff_start: "15:00"
+  mis_squareoff_hard_deadline: "15:10"
+  mis_emergency_market_close: "15:12"
+
+trailing_sl:
+  enabled: true
+  breakeven_at_pct: 0.02
+  trail_start_pct: 0.035
+  trail_gap_pct: 0.015
+  mis:
+    breakeven_at_pct: 0.02            # Auto-breakeven at +2.0% intraday gain (agent may also trail manually anytime)
+    trail_start_pct: 0.035            # Auto-trail starts at +3.5% gain
+    trail_gap_pct: 0.015              # Trail 1.5% behind LTP
+
+risk:
+  daily_loss_limit_pct: 0.05          # 5% (₹50k) hard daily drawdown circuit breaker
+  default_sl_pct: 0.015
+  min_sl_pct: 0.003                   # 0.3% min stop (allows tight intraday scalps)
+  max_sl_pct: 0.04                    # 4.0% max intraday stop
+  min_confidence: 0.45                # Light conviction floor — agent decides freely
+  min_risk_reward: 1.2                # Allows high-win-rate scalps & mean-reversion setups
+  max_risk_per_trade_pct: 0.015       # 1.5% (₹15k) max stop-loss risk per trade on leveraged notional
+  max_ltp_deviation_pct: 0.05
+  min_trail_gap_pct: 0.003
+  min_mis_trail_gap_pct: 0.003        # 0.3% min trail-gap below/above LTP on manual MODIFY
+  min_modify_delta_pct: 0.0025        # 0.25% min SL step on manual MODIFY
+  allow_same_session_reentry: true    # Intraday desk may re-enter a symbol if setup re-triggers
+  event_trade_max_pct: 0.15
+  event_trade_min_confidence: 0.65
+
+resilience:
+  agy_safe_mode_timeout_min: 15
+  sl_health_check_interval_min: 5
+  duplicate_order_window_min: 3
+  daily_backup_enabled: true
+  backup_destination: "backups/"
+
+agy:
+  binary: "agy"
+  default_model: "gemini-4-neon-high"
+  quota_group: "Gemini Models"
+  quota_warning_pct: 25.0
+  quota_critical_pct: 10.0
+  quota_exhausted_pct: 0.0
+  quota_failover_pct: 0.0
+  pm_persistent_session: true
+  pm_max_turns_per_session: 16
+  pm_turn_timeout_seconds: 480
+  models:
+    portfolio_manager: "gemini-4-neon-high"
+    premarket_analyst: "gemini-4-neon-high"
+    stock_researcher: "gemini-4-neon-high"
+    risk_critic: "gemini-4-neon-high"
+    strategy_daily: "gemini-4-neon-high"
+    strategy_weekly: "gemini-4-neon-xhigh"
+
+claude_fallback:
+  enabled: true
+  binary: "claude"
+  default_model: "sonnet"
+  effort: "high"
+  models:
+    portfolio-manager: "opus"
+    premarket-analyst: "sonnet"
+    stock-researcher: "sonnet"
+    risk-critic: "sonnet"
+    strategy-reviewer: "opus"
+
+# Isolated MCP server port (separate from primary bot on 8765)
+mcp:
+  host: "127.0.0.1"
+  port: 8766
+
+# Faster intraday cadence (25m in golden opening hour, 30m mid-day, 14:45 clean square-off)
+# Deliberately staggered away from primary bot's timestamps so Dhan API calls never collide.
+pipeline:
+  premarket_time_ist: "07:55"
+  eod_time_ist: "15:35"
+  strategy_daily_time_ist: "16:15"
+  strategy_weekly_time_ist: "09:20"
+  decision_schedule_ist:
+    - "09:25"
+    - "09:50"
+    - "10:15"
+    - "10:45"
+    - "11:15"
+    - "11:45"
+    - "12:15"
+    - "12:45"
+    - "13:15"
+    - "13:45"
+    - "14:15"
+    - "14:45"
+  top_movers_count: 25
+  top_per_sector_count: 3
+  gap_threshold_pct: 1.5
+  high_low_proximity_pct: 2.0
+
+events:
+  enabled: true
+  check_interval_minutes: 5
+  debounce_minutes: 8
+  max_event_wakeups_per_day: 6
+  held_move_trigger_pct: 1.5          # Wake PM if any open MIS position moves >= 1.5%
+  nifty_move_trigger_pct: 0.7         # Wake PM if Nifty 50 moves >= 0.7% since last turn
+  risk_drawdown_trigger_pct: 2.0      # Wake Risk Critic only on meaningful intraday drawdown (>= 2%)
+  risk_sector_trigger_pct: 45.0
+  risk_vix_spike_pct: 12.0
+  risk_critic_cooldown_minutes: 60
+
+ai:
+  daily_candles_count: 10
+
+llm_pricing:
+  gemini-4-neon:
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+    cache_read_per_1m: 0.0
+    cache_create_per_1m: 0.0
+  gemini-4-carbon:
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+    cache_read_per_1m: 0.0
+    cache_create_per_1m: 0.0
+  gemini-4-hydrogen:
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+    cache_read_per_1m: 0.0
+    cache_create_per_1m: 0.0
+
+dhan:
+  client_id: "${DHAN_CLIENT_ID}"
+  pin: "${DHAN_PIN}"
+  totp_secret: "${DHAN_TOTP_SECRET}"
+  access_token: "${DHAN_ACCESS_TOKEN}"
+
+telegram:
+  bot_token: "${TELEGRAM_BOT_TOKEN}"
+  chat_id: "${TELEGRAM_CHAT_ID}"
+
+email:
+  smtp_host: "${SMTP_HOST}"
+  smtp_port: "${SMTP_PORT}"
+  smtp_user: "${SMTP_USER}"
+  smtp_password: "${SMTP_PASSWORD}"
+  from_email: "${ALERT_EMAIL_FROM}"
+  to_email: "${ALERT_EMAIL_TO}"
+  use_tls: true
+
+database:
+  path: "data/intraday_bot.db"
+
+backup:
+  enabled: true
+  local_dir: "backups/"
+  keep_local_days: 7
+
+logging:
+  level: "INFO"
+  log_dir: "logs_intraday/"
+  save_prompts: true
+  save_responses: true
+
+etfs:
+  approved:
+    - NIFTYBEES
+    - BANKBEES
+    - GOLDBEES
+    - ITBEES
+    - PSUBNKBEES
+    - JUNIORBEES
+    - LIQUIDBEES
+    - CPSEETF
+    - SILVERBEES
+    - PHARMABEES
+    - MOM50

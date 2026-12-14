@@ -78,6 +78,7 @@ class TradingToolbox:
         trade_csv_logger=None,
         data_client=None,
         project_root: Optional[str] = None,
+        outputs_dir: Optional[str] = None,
         session_id: str = "",
         index_quotes_fn=None,
         etf_quotes_fn=None,
@@ -110,7 +111,7 @@ class TradingToolbox:
             risk_config_path=os.path.join(self.project_root, "src", "agents", "risk_config.yaml"),
         )
         self._nifty500_table: Optional[list[dict]] = None
-        self._outputs_dir = os.path.join(self.project_root, "src", "agents", "outputs")
+        self._outputs_dir = outputs_dir or os.path.join(self.project_root, "src", "agents", "outputs")
 
     # ─── 1. MARKET OVERVIEW & UNIVERSE DISCOVERY ───
 
@@ -156,7 +157,8 @@ class TradingToolbox:
         """
         Screen the ~510-stock NSE/BSE universe + ETFs on demand.
         sort_by: top_gainers | top_losers | volume_surges | near_52w_high |
-                 near_52w_low | gap_up | gap_down | sector_leaders
+                 near_52w_low | gap_up | gap_down | sector_leaders |
+                 day_high_breakout | day_low_breakdown
         """
         if not self.warehouse:
             return {"error": "DataWarehouse not initialized", "stocks": []}
@@ -194,14 +196,32 @@ class TradingToolbox:
                 vol_ratio = (pack.volume_stats.get("volume_ratio", 0) if pack else 0) or 0
                 if min_volume_ratio and vol_ratio < min_volume_ratio:
                     continue
-                items.append({
+                d_high = float((pack.day_high if pack else 0) or 0)
+                d_low = float((pack.day_low if pack else 0) or 0)
+                d_open = float((pack.day_open if pack else 0) or 0)
+                rng = d_high - d_low
+                range_pos_pct = round((ltp - d_low) / rng * 100.0, 1) if rng > 0 else 50.0
+                row_item = {
                     "symbol": sym,
                     "ltp": round(ltp, 2),
                     "change_pct": q.get("change_pct", 0),
                     "volume_ratio": round(vol_ratio, 2),
                     "sector": sec,
-                })
-            if sort_by == "top_losers":
+                }
+                if d_high > 0 and d_low > 0:
+                    row_item["day_open"] = round(d_open, 2)
+                    row_item["day_high"] = round(d_high, 2)
+                    row_item["day_low"] = round(d_low, 2)
+                    row_item["range_pos_pct"] = range_pos_pct
+                if sort_by == "day_high_breakout":
+                    if d_high > 0 and range_pos_pct >= 85.0 and row_item["change_pct"] > 0.5:
+                        items.append(row_item)
+                elif sort_by == "day_low_breakdown":
+                    if d_low > 0 and range_pos_pct <= 15.0 and row_item["change_pct"] < -0.5:
+                        items.append(row_item)
+                else:
+                    items.append(row_item)
+            if sort_by in ("top_losers", "day_low_breakdown"):
                 items.sort(key=lambda x: x["change_pct"])
             elif sort_by == "volume_surges":
                 items.sort(key=lambda x: x["volume_ratio"], reverse=True)
