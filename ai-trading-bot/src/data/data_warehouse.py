@@ -135,7 +135,7 @@ class DataWarehouse:
         if fresh is None:
             return None
 
-        # Preserve live quote fields if pack already exists
+        # Preserve live quote & intraday fields if pack already exists
         if pack:
             fresh.ltp = pack.ltp or fresh.ltp
             fresh.day_open = pack.day_open or fresh.day_open
@@ -144,6 +144,10 @@ class DataWarehouse:
             fresh.prev_close = pack.prev_close or fresh.prev_close
             fresh.volume = pack.volume or fresh.volume
             fresh.change_pct = pack.change_pct or fresh.change_pct
+            if pack.intraday_df is not None and not pack.intraday_df.empty:
+                fresh.intraday_df = pack.intraday_df
+            if pack.vwap:
+                fresh.vwap = pack.vwap
 
         self._data[symbol] = fresh
         return fresh
@@ -354,7 +358,9 @@ class DataWarehouse:
                 continue
 
             pack = self._data[symbol]
-            pack.intraday_df = self.market_data.fetch_intraday_candles(symbol)
+            pack.intraday_df = self.market_data.fetch_intraday_candles(
+                symbol, pack.exchange or "NSE", interval="5minute"
+            )
 
             if pack.intraday_df is not None and not pack.intraday_df.empty:
                 pack.vwap = self.indicator_engine.compute_vwap(pack.intraday_df)

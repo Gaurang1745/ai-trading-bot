@@ -182,12 +182,15 @@ class Orchestrator:
         paths_cfg = self.config.get("paths", {}) or {}
 
         def _abs_path(rel_or_abs: str) -> str:
-            return rel_or_abs if os.path.isabs(rel_or_abs) else os.path.join(self._project_root, rel_or_abs)
+            expanded = os.path.expanduser(rel_or_abs)
+            return expanded if os.path.isabs(expanded) else os.path.join(self._project_root, expanded)
 
         self._playbook_path = _abs_path(paths_cfg.get("playbook", os.path.join("config", "playbook.yaml")))
         self._risk_config_path = _abs_path(paths_cfg.get("risk_config", os.path.join("src", "agents", "risk_config.yaml")))
         self._agent_workspace = _abs_path(paths_cfg["agent_workspace"]) if paths_cfg.get("agent_workspace") else self._project_root
+        self._agent_prompts_src = _abs_path(paths_cfg["agent_prompts_src"]) if paths_cfg.get("agent_prompts_src") else ""
         self._outputs_dir = _abs_path(paths_cfg.get("outputs_dir", os.path.join("src", "agents", "outputs")))
+        self._sync_agent_workspace()
 
         self.playbook_manager = PlaybookManager(
             playbook_path=self._playbook_path,
@@ -222,6 +225,22 @@ class Orchestrator:
         # In-process MCP Server (started during boot)
         self.toolbox: Optional[TradingToolbox] = None
         self.mcp_server: Optional[TradingMCPServer] = None
+
+    def _sync_agent_workspace(self):
+        """
+        Sync version-controlled agent prompts into an isolated external workspace
+        directory (outside the main git repo so `agy` never walks up to parent `.agents/`).
+        """
+        if not self._agent_prompts_src or self._agent_workspace == self._project_root:
+            return
+        try:
+            dest_agents = os.path.join(self._agent_workspace, ".agents", "agents")
+            os.makedirs(dest_agents, exist_ok=True)
+            if os.path.isdir(self._agent_prompts_src):
+                shutil.copytree(self._agent_prompts_src, dest_agents, dirs_exist_ok=True)
+                logger.info(f"Synced agent workspace prompts: {self._agent_prompts_src} -> {dest_agents}")
+        except Exception as e:
+            logger.error(f"Failed syncing agent workspace prompts: {e}")
 
     # ─── BOOT SEQUENCE ───
 

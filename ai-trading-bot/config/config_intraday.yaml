@@ -13,7 +13,9 @@ experiment:
 paths:
   playbook: "config/playbook_intraday.yaml"
   risk_config: "src/agents/risk_config_intraday.yaml"
-  agent_workspace: "runtime/intraday"
+  # Keep agent workspace OUTSIDE the main git repo so `agy` cannot walk up to parent `.agents/`!
+  agent_workspace: "~/.trading-workspaces/intraday"
+  agent_prompts_src: "runtime/intraday/.agents/agents"
   outputs_dir: "src/agents/outputs_intraday"
 
 data:

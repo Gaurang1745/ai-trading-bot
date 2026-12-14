@@ -145,3 +145,36 @@ class TestIntradayDeskConfigAndGuardrails:
             text = f.read_text(encoding="utf-8").lower()
             assert "paper" not in text, f"Mode leak ('paper') found in {f}"
             assert "simulat" not in text or "simulate_order" in text
+
+    def test_warehouse_ensure_loaded_preserves_intraday_df_and_vwap(self):
+        from src.data.data_warehouse import DataWarehouse, StockDataPack
+        from src.data.levels import LevelCalculator
+        from src.data.patterns import PatternDetector
+
+        daily_df = pd.DataFrame([
+            {"date": f"2026-12-{d:02d}", "open": 100 + d, "high": 105 + d, "low": 98 + d, "close": 103 + d, "volume": 1000000}
+            for d in range(1, 15)
+        ])
+        t0 = datetime(2026, 12, 14, 9, 15, tzinfo=IST)
+        intra_df = pd.DataFrame([
+            {"date": t0 + timedelta(minutes=5 * i), "open": 115 + i * 0.5, "high": 116 + i * 0.5, "low": 114 + i * 0.5, "close": 115.5 + i * 0.5, "volume": 50000}
+            for i in range(10)
+        ])
+        mock_md = MagicMock()
+        mock_md.fetch_daily_candles.return_value = daily_df
+        mock_md.fetch_intraday_candles.return_value = intra_df
+        mock_md.compute_volume_stats.return_value = {"avg_volume_20d": 1000000, "volume_ratio": 1.2}
+
+        wh = DataWarehouse(mock_md, IndicatorEngine(), LevelCalculator(), PatternDetector(), {"ai": {"daily_candles_count": 10}})
+        wh._data["AXISBANK"] = StockDataPack(symbol="AXISBANK", exchange="NSE", ltp=120.0)
+
+        wh.refresh_intraday(["AXISBANK"])
+        assert wh._data["AXISBANK"].intraday_df is not None and len(wh._data["AXISBANK"].intraday_df) == 10
+        assert wh._data["AXISBANK"].vwap is not None
+
+        # Calling ensure_loaded AFTER refresh_intraday must preserve intraday_df and vwap!
+        loaded = wh.ensure_loaded("AXISBANK")
+        assert loaded is not None
+        assert loaded.intraday_df is not None and len(loaded.intraday_df) == 10
+        assert loaded.vwap is not None
+        mock_md.fetch_intraday_candles.assert_called_once_with("AXISBANK", "NSE", interval="5minute")

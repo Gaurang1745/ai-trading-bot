@@ -267,6 +267,14 @@ class TradingToolbox:
             except Exception as e:
                 logger.debug(f"Live LTP refresh failed for {sym}: {e}")
 
+        if self.warehouse:
+            try:
+                pack = self.warehouse.ensure_loaded(sym, exch)
+                if pack is not None and live_ltp > 0:
+                    pack.ltp = live_ltp
+            except Exception as e:
+                logger.debug(f"ensure_loaded failed for {sym}: {e}")
+
         if include_intraday and self.warehouse:
             try:
                 self.warehouse.refresh_intraday([sym])
