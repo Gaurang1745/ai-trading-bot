@@ -39,6 +39,11 @@ class StockDataPack:
     prev_close: float = 0.0
     volume: int = 0
     change_pct: float = 0.0
+    average_price: float = 0.0          # Official exchange tick-weighted VWAP (quote_data)
+    buy_quantity: int = 0               # Live total order-book buy depth qty
+    sell_quantity: int = 0              # Live total order-book sell depth qty
+    upper_circuit_limit: float = 0.0
+    lower_circuit_limit: float = 0.0
 
     # Pre-computed
     indicators: dict = field(default_factory=dict)
@@ -77,6 +82,9 @@ class DataWarehouse:
         self._sector_map: dict[str, str] = {}
         self._boot_complete = False
         self._daily_candles_count = config.get("ai", {}).get("daily_candles_count", 15)
+        # Per-day in-memory cache of daily-parquet derived stats:
+        # {symbol: (trade_date_str, prev_close, base_volume_stats, range_52w)}
+        self._daily_stats_cache: dict[str, tuple[str, float, dict, dict]] = {}
 
     def boot(
         self, universe: list[str], sector_map: dict[str, str] = None
@@ -144,6 +152,13 @@ class DataWarehouse:
             fresh.prev_close = pack.prev_close or fresh.prev_close
             fresh.volume = pack.volume or fresh.volume
             fresh.change_pct = pack.change_pct or fresh.change_pct
+            fresh.average_price = pack.average_price or fresh.average_price
+            fresh.buy_quantity = pack.buy_quantity or fresh.buy_quantity
+            fresh.sell_quantity = pack.sell_quantity or fresh.sell_quantity
+            fresh.upper_circuit_limit = pack.upper_circuit_limit or fresh.upper_circuit_limit
+            fresh.lower_circuit_limit = pack.lower_circuit_limit or fresh.lower_circuit_limit
+            if pack.volume_stats:
+                fresh.volume_stats = dict(pack.volume_stats)
             if pack.intraday_df is not None and not pack.intraday_df.empty:
                 fresh.intraday_df = pack.intraday_df
             if pack.vwap:
@@ -237,19 +252,74 @@ class DataWarehouse:
         pack.last_updated = datetime.now()
         return pack
 
+    def _get_daily_derived_stats(self, symbol: str, exchange: str) -> tuple[float, dict, dict]:
+        """
+        Return (prev_close, base_volume_stats, range_52w) from daily parquet cache,
+        memoized per (symbol, today) so refresh_quotes doesn't re-read 500+ parquets every cycle.
+        """
+        from datetime import date as _d
+        today_str = _d.today().isoformat()
+        cached = self._daily_stats_cache.get(symbol)
+        if cached is not None and cached[0] == today_str:
+            return cached[1], dict(cached[2]), dict(cached[3])
+
+        df = self.market_data.fetch_daily_candles(
+            symbol, exchange or "NSE", days=400,
+            use_cache=True, cache_only=True,
+        )
+        prev_close = 0.0
+        vol_stats: dict = {}
+        range_52w: dict = {}
+        if df is not None and not df.empty:
+            try:
+                last_date = df.iloc[-1]["date"]
+                last_dt = last_date.date() if hasattr(last_date, "date") else None
+                if last_dt is not None and last_dt < _d.today():
+                    prev_close = float(df.iloc[-1]["close"])
+                elif len(df) >= 2:
+                    prev_close = float(df.iloc[-2]["close"])
+            except Exception:
+                pass
+            try:
+                vol_stats = self.market_data.compute_volume_stats(df)
+            except Exception:
+                vol_stats = {}
+            if len(df) >= 20:
+                try:
+                    lookback = df.tail(252)
+                    range_52w = {
+                        "high_52w": float(lookback["high"].max()),
+                        "low_52w": float(lookback["low"].min()),
+                    }
+                except Exception:
+                    range_52w = {}
+            self._daily_stats_cache[symbol] = (today_str, prev_close, vol_stats, range_52w)
+
+        return prev_close, dict(vol_stats), dict(range_52w)
+
     def refresh_quotes(self, universe: list[str]) -> None:
         """
         Update live quotes for all stocks in the universe.
-        NOTE on Dhan semantics: `ohlc.close` returned by Dhan's ohlc_data
+        NOTE on Dhan semantics: `ohlc.close` returned by Dhan's ohlc_data/quote_data
         endpoint is TODAY's close (equal to last_price after market close),
         NOT yesterday's close. For correct change_pct / gap calculation we
         read previous close from the disk-cached daily candles.
         """
+        from datetime import timedelta as _td, timezone as _tz
+        ist = _tz(_td(hours=5, minutes=30))
+        now_ist = datetime.now(ist)
+        mins_since_open = (now_ist.hour * 60 + now_ist.minute) - (9 * 60 + 15)
+        exp_vol_frac = (
+            self.indicator_engine._expected_nse_volume_fraction(mins_since_open)
+            if 5 <= mins_since_open <= 375
+            else 1.0
+        )
+
         t0 = time.time()
         quotes = self.market_data.fetch_bulk_quotes(universe)
         logger.info(
             f"refresh_quotes: fetched {len(quotes)}/{len(universe)} quotes "
-            f"in {time.time() - t0:.1f}s"
+            f"in {time.time() - t0:.2f}s"
         )
 
         updated = 0
@@ -257,49 +327,42 @@ class DataWarehouse:
         for symbol, quote in quotes.items():
             if symbol in self._data:
                 pack = self._data[symbol]
-                pack.ltp = quote.get("last_price", 0)
-                ohlc = quote.get("ohlc", {})
-                pack.day_open = ohlc.get("open", 0)
-                pack.day_high = ohlc.get("high", 0)
-                pack.day_low = ohlc.get("low", 0)
-                pack.day_close = ohlc.get("close", 0)  # TODAY's close (= ltp after hours)
-                pack.volume = quote.get("volume", 0)
+                pack.ltp = float(quote.get("last_price", 0) or 0)
+                ohlc = quote.get("ohlc", {}) or {}
+                pack.day_open = float(ohlc.get("open", 0) or 0)
+                pack.day_high = float(ohlc.get("high", 0) or 0)
+                pack.day_low = float(ohlc.get("low", 0) or 0)
+                pack.day_close = float(ohlc.get("close", 0) or 0)  # TODAY's close (= ltp after hours)
+                pack.volume = int(quote.get("volume", 0) or 0)
+                pack.average_price = float(quote.get("average_price", 0) or 0)
+                pack.buy_quantity = int(quote.get("buy_quantity", 0) or 0)
+                pack.sell_quantity = int(quote.get("sell_quantity", 0) or 0)
+                pack.upper_circuit_limit = float(quote.get("upper_circuit_limit", 0) or 0)
+                pack.lower_circuit_limit = float(quote.get("lower_circuit_limit", 0) or 0)
+                if pack.average_price > 0:
+                    pack.vwap = pack.average_price
 
-                # Cache-only read: the parquet is rewritten daily by the
-                # EOD warm_universe(force_refresh=True) job, so daytime
-                # cycles must never call the Dhan API. cache_only=True
-                # short-circuits the API fallthrough on cache miss.
-                # 400 calendar days ≈ 280 trading days, guarantees true 52w coverage.
-                df = self.market_data.fetch_daily_candles(
-                    symbol, pack.exchange or "NSE", days=400,
-                    use_cache=True, cache_only=True,
+                prev_close, vol_stats, range_52w = self._get_daily_derived_stats(
+                    symbol, pack.exchange or "NSE"
                 )
-                prev_close = 0.0
-                if df is not None and not df.empty:
-                    try:
-                        from datetime import date as _d
-                        last_date = df.iloc[-1]["date"]
-                        last_dt = last_date.date() if hasattr(last_date, "date") else None
-                        if last_dt is not None and last_dt < _d.today():
-                            prev_close = float(df.iloc[-1]["close"])
-                        elif len(df) >= 2:
-                            prev_close = float(df.iloc[-2]["close"])
-                    except Exception:
-                        pass
-                    # Seed volume_stats + 52w range every cycle — cheap from df
-                    try:
-                        pack.volume_stats = self.market_data.compute_volume_stats(df)
-                    except Exception:
-                        pass
-                    if len(df) >= 20:
-                        try:
-                            lookback = df.tail(252)
-                            pack.range_52w = {
-                                "high_52w": float(lookback["high"].max()),
-                                "low_52w": float(lookback["low"].min()),
-                            }
-                        except Exception:
-                            pass
+                if vol_stats:
+                    # Enrich volume_ratio using live cumulative session volume adjusted for time of day!
+                    avg_20d = float(vol_stats.get("avg_volume_20d", 0) or 0)
+                    if pack.volume > 0 and avg_20d > 0:
+                        exp_vol = avg_20d * max(0.05, exp_vol_frac)
+                        vol_stats["live_volume"] = pack.volume
+                        vol_stats["raw_volume_ratio"] = round(pack.volume / avg_20d, 2)
+                        vol_stats["volume_ratio"] = round(pack.volume / exp_vol, 2)
+                    pack.volume_stats = vol_stats
+                if range_52w:
+                    q_h52 = float(quote.get("high_52w", 0) or 0)
+                    q_l52 = float(quote.get("low_52w", 0) or 0)
+                    if q_h52 > 0:
+                        range_52w["high_52w"] = max(range_52w.get("high_52w", 0), q_h52)
+                    if q_l52 > 0:
+                        existing_l52 = range_52w.get("low_52w", 0)
+                        range_52w["low_52w"] = min(existing_l52, q_l52) if existing_l52 > 0 else q_l52
+                    pack.range_52w = range_52w
 
                 if prev_close > 0:
                     pack.prev_close = prev_close
@@ -363,7 +426,8 @@ class DataWarehouse:
             )
 
             if pack.intraday_df is not None and not pack.intraday_df.empty:
-                pack.vwap = self.indicator_engine.compute_vwap(pack.intraday_df)
+                computed_vwap = self.indicator_engine.compute_vwap(pack.intraday_df)
+                pack.vwap = pack.average_price or computed_vwap
 
     # ─── RETRIEVAL ───
 
@@ -383,6 +447,11 @@ class DataWarehouse:
                 "day_high": pack.day_high,
                 "day_low": pack.day_low,
                 "prev_close": pack.prev_close,
+                "average_price": pack.average_price,
+                "buy_quantity": pack.buy_quantity,
+                "sell_quantity": pack.sell_quantity,
+                "upper_circuit_limit": pack.upper_circuit_limit,
+                "lower_circuit_limit": pack.lower_circuit_limit,
                 "sector": pack.sector,
             }
         return result

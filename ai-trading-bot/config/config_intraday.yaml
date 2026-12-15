@@ -20,8 +20,10 @@ paths:
 
 data:
   shared_cache_path: "data/shared_market_cache.db"
-  refresh_daily_cache_at_eod: false   # Shared daily parquet cache refreshed once by primary bot
-  owns_dhan_token_refresh: false      # Reloads primary bot's 06:30 token at 06:35 (never invalidates it)
+  local_reader_only: true             # Reads all quotes & 1m->5m/15m/30m/60m bars from market-data-sync (0 Dhan calls)
+  sync_service_url: "http://127.0.0.1:8770"
+  refresh_daily_cache_at_eod: false   # Owned by single-writer market-data-sync.service at 15:45 IST
+  owns_dhan_token_refresh: false      # Owned by single-writer market-data-sync.service at 06:30 IST
 
 trading:
   mode: "PAPER"

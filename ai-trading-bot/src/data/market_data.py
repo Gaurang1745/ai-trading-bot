@@ -113,6 +113,16 @@ class MarketDataFetcher:
             logger.error(f"Failed to fetch daily candles for {symbol}: {e}")
             return None
 
+    def _call_get_intraday(
+        self, token: int, interval: str, exchange: str, symbol: str
+    ) -> list[dict]:
+        """Pass symbol_key when supported so local-reader mode can resample 1m bars directly."""
+        symbol_key = f"{exchange}:{symbol}"
+        try:
+            return self.data_client.get_intraday_candles(token, interval, symbol_key=symbol_key)
+        except TypeError:
+            return self.data_client.get_intraday_candles(token, interval)
+
     def fetch_intraday_candles(
         self,
         symbol: str,
@@ -125,7 +135,7 @@ class MarketDataFetcher:
             return None
 
         try:
-            candles = self.data_client.get_intraday_candles(token, interval)
+            candles = self._call_get_intraday(token, interval, exchange, symbol)
             if not candles:
                 return None
 
@@ -164,7 +174,7 @@ class MarketDataFetcher:
             return None
 
         try:
-            candles = self.data_client.get_intraday_candles(token, interval)
+            candles = self._call_get_intraday(token, interval, exchange, symbol)
             if not candles or len(candles) < 2:
                 return None
 

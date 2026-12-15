@@ -5,13 +5,16 @@ Rate limits: 1 req/sec, 20K requests/day.
 No order execution — paper trading only.
 """
 
+import csv
 import logging
+import os
 import time
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import pandas as pd
+import requests
 
 logger = logging.getLogger(__name__)
 
@@ -52,12 +55,23 @@ class DhanDataClient:
         notifier=None,
         shared_cache_path: Optional[str] = None,
         token_file: Optional[str] = None,
+        local_reader_only: bool = False,
+        sync_service_url: str = "",
+        instruments_cache_path: Optional[str] = None,
     ):
         self._client_id = client_id
         self._access_token = access_token
         self._token_file = token_file
+        self._local_reader_only = bool(local_reader_only)
+        self._sync_service_url = (sync_service_url or "").rstrip("/")
+        self._instruments_cache_path = instruments_cache_path
         self._token_file_mtime: float = self._read_token_mtime()
-        self.dhan = self._build_sdk_client(client_id, access_token)
+        self._last_stale_warn_at: float = 0.0
+        self.dhan = (
+            None
+            if (self._local_reader_only or not client_id or not access_token)
+            else self._build_sdk_client(client_id, access_token)
+        )
         self.notifier = notifier
         self._shared_cache = None
         if shared_cache_path:
@@ -88,6 +102,8 @@ class DhanDataClient:
             "NSE:NIFTY IT": "NSE:NIFTYIT",
             "NSE:INDIA VIX": "NSE:INDIA VIX",
         }
+        if self._instruments_cache_path:
+            self._load_mapping_from_csv(self._instruments_cache_path)
 
     @staticmethod
     def _build_sdk_client(client_id: str, access_token: str):
@@ -132,10 +148,52 @@ class DhanDataClient:
         self.dhan = self._build_sdk_client(self._client_id, new_token)
         self._token_file_mtime = self._read_token_mtime()
 
+    def _load_mapping_from_csv(self, csv_path: str) -> None:
+        """Populate symbol <-> security_id maps from local instruments_cache.csv (zero network calls)."""
+        if not csv_path or not os.path.exists(csv_path):
+            return
+        try:
+            loaded = 0
+            with open(csv_path, "r", encoding="utf-8") as f:
+                for row in csv.DictReader(f):
+                    exchange = str(row.get("exchange") or "").strip()
+                    symbol = str(row.get("tradingsymbol") or "").strip()
+                    if not exchange or not symbol:
+                        continue
+                    try:
+                        sec_id = int(row.get("instrument_token") or 0)
+                    except (ValueError, TypeError):
+                        continue
+                    if sec_id <= 0:
+                        continue
+                    seg = str(row.get("segment") or "")
+                    inst_type = str(row.get("instrument_type") or "")
+                    is_eq = inst_type == "EQ" or seg.endswith("-EQ")
+                    dhan_seg = (
+                        ("NSE_EQ" if exchange == "NSE" else "BSE_EQ")
+                        if is_eq
+                        else ("IDX_I" if seg.endswith("-I") else f"{exchange}_EQ")
+                    )
+                    key = f"{exchange}:{symbol}"
+                    if key not in self._symbol_info:
+                        self._symbol_info[key] = (sec_id, dhan_seg)
+                        self._secid_to_symbol[sec_id] = key
+                        if is_eq:
+                            self._symbol_to_secid[key] = sec_id
+                        loaded += 1
+            if loaded:
+                logger.info(f"Loaded {loaded} symbol mappings from local cache {csv_path}")
+        except Exception as e:
+            logger.debug(f"Failed loading symbol mapping from CSV {csv_path}: {e}")
+
     def _ensure_mapping(self, keys: list[str]) -> None:
         """Ensure all keys have security_id mappings. Load instruments if needed."""
         missing = [k for k in keys if k not in self._symbol_to_secid]
         if missing and not self._symbol_to_secid:
+            if self._local_reader_only:
+                if self._instruments_cache_path:
+                    self._load_mapping_from_csv(self._instruments_cache_path)
+                return
             logger.info("Loading Dhan instrument list for symbol mapping...")
             self._load_instrument_mapping()
 
@@ -233,32 +291,73 @@ class DhanDataClient:
                 time.sleep(wait)
 
     def _is_rate_limit_response(self, resp: dict) -> bool:
-        """Detect Dhan's '805 too many requests' soft failure."""
-        if resp.get("status") == "success":
+        """Detect Dhan's '805 too many requests' or empty-remarks transient throttle failure."""
+        if not isinstance(resp, dict) or resp.get("status") == "success":
+            return False
+        raw_low = str(resp).lower()
+        # Never treat real auth failures as rate limits
+        if any(tok in raw_low for tok in ("dh-906", "invalid token", "unauthorized", "token expired")):
             return False
         data = resp.get("data", {})
         if isinstance(data, dict):
             inner = data.get("data", {})
             if isinstance(inner, dict) and "805" in inner:
                 return True
+        if any(tok in raw_low for tok in ("805", "too many requests", "rate limit")):
+            return True
+        # Dhan frequently returns an all-None remarks dict on burst throttling
+        remarks = resp.get("remarks")
+        if (
+            isinstance(remarks, dict)
+            and remarks.get("error_code") is None
+            and remarks.get("error_type") is None
+            and remarks.get("error_message") is None
+        ):
+            return True
         return False
+
+    @staticmethod
+    def _is_nse_market_hours(now_ist: Optional[datetime] = None) -> bool:
+        dt = now_ist or datetime.now(IST)
+        if dt.weekday() >= 5:
+            return False
+        mins = dt.hour * 60 + dt.minute
+        return (9 * 60 + 15) <= mins <= (15 * 60 + 30)
+
+    def _warn_if_sync_stale(self) -> None:
+        """Warn (rate-limited to every 5m) if market-data-sync heartbeat is stale during market hours."""
+        if not self._shared_cache or not self._is_nse_market_hours():
+            return
+        now = time.time()
+        if now - self._last_stale_warn_at < 300:
+            return
+        health = self._shared_cache.get_sync_health()
+        age = health.get("age_seconds")
+        if age is not None and age > 120:
+            self._last_stale_warn_at = now
+            logger.warning(
+                f"SharedMarketCache heartbeat is stale ({age:.0f}s old) during NSE market hours — "
+                f"check market-data-sync.service"
+            )
 
     def _call_market_feed(self, method_name: str, seg_groups: dict) -> dict:
         """
-        Call a Dhan market-feed method (ticker_data / ohlc_data) with
+        Call a Dhan market-feed method (ticker_data / ohlc_data / quote_data) with
         rate-limit awareness and shared-token hot-reload.
         """
+        if self.dhan is None:
+            return {"status": "failure", "remarks": "Dhan SDK disabled in local_reader_only mode"}
         self._sync_shared_token_if_updated()
         method = getattr(self.dhan, method_name)
         backoff = 2.0
         for attempt in range(3):
             self._limiter.wait()
             resp = method(seg_groups)
-            if resp.get("status") == "success":
+            if isinstance(resp, dict) and resp.get("status") == "success":
                 return resp
             if self._is_rate_limit_response(resp):
                 logger.warning(
-                    f"Dhan {method_name} rate-limited (805), "
+                    f"Dhan {method_name} rate-limited/throttled, "
                     f"backing off {backoff:.0f}s (attempt {attempt + 1}/3)"
                 )
                 time.sleep(backoff)
@@ -270,15 +369,105 @@ class DhanDataClient:
 
     # ─── QUOTES ───
 
-    def get_quote(self, instruments: list[str]) -> dict:
+    def get_full_quote(self, instruments: list[str], bypass_cache: bool = False) -> dict:
         """
-        Get OHLC quotes for instruments (LTP + open/high/low/close + volume).
-        Uses SharedMarketCache (15s TTL) across co-located processes so multiple
-        experiments fetch live Dhan quotes ONCE and share them cleanly.
+        Fetch full market-depth quotes via Dhan `quote_data` (single bulk call up to 900 symbols):
+        returns last_price, ohlc, live cumulative volume, official exchange average_price (VWAP),
+        buy_quantity, sell_quantity, 52-week high/low, and upper/lower circuit limits.
+        Used by `market-data-sync.service`; falls back to `get_quote` in local_reader_only mode.
         """
+        if self._local_reader_only:
+            return self.get_quote(instruments)
+
         result: dict[str, dict] = {}
         missing = list(instruments)
-        if self._shared_cache is not None and instruments:
+        if not bypass_cache and self._shared_cache is not None and instruments:
+            cached = self._shared_cache.get_quotes(instruments, require_ohlc=True)
+            if cached:
+                result.update(cached)
+                missing = [k for k in instruments if k not in cached]
+                if not missing:
+                    return result
+
+        self._ensure_mapping(missing)
+
+        seg_groups: dict[str, list[int]] = {}
+        key_by_secid: dict[int, str] = {}
+        for key in missing:
+            info = self._resolve(key)
+            if not info:
+                continue
+            sec_id, segment = info
+            seg_groups.setdefault(segment, []).append(sec_id)
+            key_by_secid[sec_id] = key
+
+        if not seg_groups:
+            return result
+
+        fetched: dict[str, dict] = {}
+        # Chunk any segment >900 to stay safely below Dhan's 1000-instrument limit
+        for segment, sec_ids in seg_groups.items():
+            for i in range(0, len(sec_ids), 900):
+                chunk = sec_ids[i : i + 900]
+                resp = self._call_market_feed("quote_data", {segment: chunk})
+                if not isinstance(resp, dict) or resp.get("status") != "success":
+                    logger.warning(
+                        f"Dhan quote_data failed for {segment} ({len(chunk)} syms): "
+                        f"{resp.get('remarks', '') if isinstance(resp, dict) else resp}; falling back to ohlc_data"
+                    )
+                    resp = self._call_market_feed("ohlc_data", {segment: chunk})
+                if not isinstance(resp, dict) or resp.get("status") != "success":
+                    logger.error(f"Dhan quote_data/ohlc_data failed for {segment}: {resp.get('remarks', '') if isinstance(resp, dict) else resp}")
+                    continue
+
+                outer = resp.get("data")
+                inner = outer.get("data", {}) if isinstance(outer, dict) else {}
+                for _, sec_data in inner.items():
+                    if not isinstance(sec_data, dict):
+                        continue
+                    for sec_id_str, quote in sec_data.items():
+                        try:
+                            sec_id = int(sec_id_str)
+                        except (ValueError, TypeError):
+                            continue
+                        key = key_by_secid.get(sec_id, "")
+                        if not key or not isinstance(quote, dict):
+                            continue
+                        fetched[key] = {
+                            "last_price": float(quote.get("last_price", 0) or 0),
+                            "ohlc": quote.get("ohlc", {}) or {},
+                            "volume": int(quote.get("volume", 0) or 0),
+                            "average_price": float(quote.get("average_price", 0) or 0),
+                            "buy_quantity": int(quote.get("buy_quantity", 0) or 0),
+                            "sell_quantity": int(quote.get("sell_quantity", 0) or 0),
+                            "last_quantity": int(quote.get("last_quantity", 0) or 0),
+                            "net_change": float(quote.get("net_change", 0) or 0),
+                            "high_52w": float(quote.get("52_week_high", 0) or 0),
+                            "low_52w": float(quote.get("52_week_low", 0) or 0),
+                            "upper_circuit_limit": float(quote.get("upper_circuit_limit", 0) or 0),
+                            "lower_circuit_limit": float(quote.get("lower_circuit_limit", 0) or 0),
+                            "last_trade_time": str(quote.get("last_trade_time", "") or ""),
+                        }
+
+        if fetched and self._shared_cache is not None:
+            self._shared_cache.put_quotes(fetched, has_ohlc=True)
+        result.update(fetched)
+        return result
+
+    def get_quote(self, instruments: list[str], bypass_cache: bool = False) -> dict:
+        """
+        Get OHLC quotes for instruments (LTP + open/high/low/close + volume + VWAP/depth if synced).
+        In `local_reader_only` mode, reads exclusively from `SharedMarketCache` (zero Dhan calls).
+        """
+        if self._local_reader_only:
+            if self._shared_cache is None or not instruments:
+                return {}
+            self._warn_if_sync_stale()
+            return self._shared_cache.get_quotes(instruments, require_ohlc=True, ttl_sec=0)
+
+        result: dict[str, dict] = {}
+        missing = list(instruments)
+        if not bypass_cache and self._shared_cache is not None and instruments:
             cached = self._shared_cache.get_quotes(instruments, require_ohlc=True)
             if cached:
                 result.update(cached)
@@ -305,12 +494,13 @@ class DhanDataClient:
 
         resp = self._call_market_feed("ohlc_data", seg_groups)
 
-        if resp.get("status") != "success":
-            logger.error(f"Dhan ohlc_data failed: {resp.get('remarks', '')}")
+        if not isinstance(resp, dict) or resp.get("status") != "success":
+            logger.error(f"Dhan ohlc_data failed: {resp.get('remarks', '') if isinstance(resp, dict) else resp}")
             return result
 
         # Dhan wraps: {"status": "success", "data": {"data": {"NSE_EQ": {...}}, "status": "success"}}
-        inner = resp.get("data", {}).get("data", {})
+        outer = resp.get("data")
+        inner = outer.get("data", {}) if isinstance(outer, dict) else {}
         fetched: dict[str, dict] = {}
 
         for segment, sec_data in inner.items():
@@ -340,8 +530,15 @@ class DhanDataClient:
     def get_ltp(self, instruments: list[str]) -> dict:
         """
         Get last traded prices (lighter than full quote).
-        Uses SharedMarketCache (10s TTL) across co-located processes.
+        In `local_reader_only` mode, reads exclusively from `SharedMarketCache` (zero Dhan calls).
         """
+        if self._local_reader_only:
+            if self._shared_cache is None or not instruments:
+                return {}
+            self._warn_if_sync_stale()
+            cached = self._shared_cache.get_quotes(instruments, require_ohlc=False, ttl_sec=0)
+            return {k: {"last_price": v.get("last_price", 0)} for k, v in cached.items()}
+
         result: dict[str, dict] = {}
         missing = list(instruments)
         if self._shared_cache is not None and instruments:
@@ -373,11 +570,12 @@ class DhanDataClient:
 
         resp = self._call_market_feed("ticker_data", seg_groups)
 
-        if resp.get("status") != "success":
-            logger.error(f"Dhan ticker_data failed: {resp.get('remarks', '')}")
+        if not isinstance(resp, dict) or resp.get("status") != "success":
+            logger.error(f"Dhan ticker_data failed: {resp.get('remarks', '') if isinstance(resp, dict) else resp}")
             return result
 
-        inner = resp.get("data", {}).get("data", {})
+        outer = resp.get("data")
+        inner = outer.get("data", {}) if isinstance(outer, dict) else {}
         fetched: dict[str, dict] = {}
 
         for segment, sec_data in inner.items():
@@ -442,12 +640,20 @@ class DhanDataClient:
     def get_index_prev_close(self, key: str) -> float:
         """
         Get yesterday's close for an index like 'NSE:NIFTY 50'.
-        Uses SharedMarketCache (daily TTL) so multiple bots fetch once per day.
+        Uses SharedMarketCache (daily TTL). In `local_reader_only` mode, never calls Dhan.
         """
         if self._shared_cache is not None:
-            cached = self._shared_cache.get_index_prev_close(key)
+            cached = self._shared_cache.get_index_prev_close(
+                key, fallback_latest_date=self._local_reader_only
+            )
             if cached > 0:
                 return cached
+        if self._local_reader_only:
+            if self._shared_cache is not None:
+                q = self._shared_cache.get_quotes([key], require_ohlc=True, ttl_sec=0).get(key) or {}
+                ohlc = q.get("ohlc") or {}
+                return float(ohlc.get("close") or 0.0)
+            return 0.0
         info = self._resolve(key)
         if not info:
             return 0.0
@@ -478,15 +684,97 @@ class DhanDataClient:
             logger.warning(f"get_index_prev_close failed for {key}: {e}")
             return 0.0
 
+    def _request_sync_backfill(self, symbol_key: str, interval: int) -> None:
+        """Ask local single-writer market-data-sync service to backfill morning intraday bars."""
+        if not self._sync_service_url or not symbol_key or ":" not in symbol_key:
+            return
+        exch, sym = symbol_key.split(":", 1)
+        url = f"{self._sync_service_url}/intraday/{exch}/{sym}"
+        try:
+            requests.get(url, params={"interval": int(interval)}, timeout=10)
+        except Exception as e:
+            logger.debug(f"Sync service backfill request failed for {symbol_key}: {e}")
+
+    @staticmethod
+    def _merge_intraday_candles(backfill: list[dict], live_bars: list[dict]) -> list[dict]:
+        """Merge backfilled morning bars with newer locally-built bars (deduped by timestamp)."""
+        if not backfill:
+            return live_bars
+        if not live_bars:
+            return backfill
+        by_ts: dict[int, dict] = {}
+        for c in backfill:
+            dt = c["date"]
+            ts = int(dt.timestamp()) if hasattr(dt, "timestamp") else int(dt)
+            by_ts[ts] = c
+        for c in live_bars:
+            dt = c["date"]
+            ts = int(dt.timestamp()) if hasattr(dt, "timestamp") else int(dt)
+            # Prefer live_bars for any bar at or after the last backfilled bar
+            by_ts[ts] = c
+        return [by_ts[ts] for ts in sorted(by_ts.keys())]
+
     def _fetch_intraday(
-        self, security_id: str, from_date: datetime, to_date: datetime, interval: int
+        self,
+        security_id: str,
+        from_date: datetime,
+        to_date: datetime,
+        interval: int,
+        symbol_key: Optional[str] = None,
     ) -> list[dict]:
-        """Fetch intraday candles from Dhan (shared 60s cross-process cache)."""
+        """
+        Fetch intraday candles.
+        - First checks local 1-min bars (`shared_bars_1m`) resampled losslessly to `interval`.
+        - In `local_reader_only` mode: NEVER calls Dhan directly; only requests a one-time
+          localhost backfill from `market-data-sync` if today's morning bars are missing.
+        """
+        now_ist = datetime.now(IST)
         td = to_date.strftime("%Y-%m-%d")
+        key = symbol_key
+        if not key:
+            try:
+                key = self._secid_to_symbol.get(int(security_id))
+            except (ValueError, TypeError):
+                key = None
+
+        if self._shared_cache is not None and key:
+            bars_1m = self._shared_cache.get_resampled_candles(key, interval, trade_date=td)
+            if bars_1m and self._shared_cache.has_morning_coverage(key, td):
+                return bars_1m
+        else:
+            bars_1m = []
+
+        if self._local_reader_only:
+            if self._shared_cache is None:
+                return []
+            ttl = self._shared_cache.intraday_ttl_sec if self._is_nse_market_hours(now_ist) else 0
+            cached = self._shared_cache.get_intraday_candles(security_id, interval, td, ttl_sec=ttl)
+            if cached is None and self._sync_service_url and key:
+                # Only ask syncer for today's backfill if market has opened on a weekday
+                if now_ist.weekday() < 5 and (now_ist.hour * 60 + now_ist.minute) >= (9 * 60 + 16):
+                    self._request_sync_backfill(key, interval)
+                    cached = self._shared_cache.get_intraday_candles(
+                        security_id, interval, td, ttl_sec=0
+                    )
+            if cached or bars_1m:
+                return self._merge_intraday_candles(cached or [], bars_1m)
+            # Pre-market / weekend fallback: return latest session's intraday bars
+            if key:
+                fallback = self._shared_cache.get_resampled_candles(
+                    key, interval, trade_date=td, fallback_latest_date=True
+                )
+                if fallback:
+                    return fallback
+            return self._shared_cache.get_intraday_candles(
+                security_id, interval, td, ttl_sec=0, fallback_latest_date=True
+            ) or []
+
         if self._shared_cache is not None:
             cached = self._shared_cache.get_intraday_candles(security_id, interval, td)
             if cached is not None:
-                return cached
+                return self._merge_intraday_candles(cached, bars_1m)
+        if self.dhan is None:
+            return bars_1m
         self._sync_shared_token_if_updated()
         self._limiter.wait()
         resp = self._retry(lambda: self.dhan.intraday_minute_data(
@@ -500,7 +788,17 @@ class DhanDataClient:
         candles = self._parse_candle_response(resp)
         if candles and self._shared_cache is not None:
             self._shared_cache.put_intraday_candles(security_id, interval, candles, td)
-        return candles
+        return self._merge_intraday_candles(candles, bars_1m)
+
+    def get_index_intraday_candles(
+        self, key: str, interval_min: int = 15, trade_date: Optional[str] = None
+    ) -> list[dict]:
+        """Read locally resampled intraday bars for an index (e.g. 'NSE:NIFTY 50') with 0 Dhan calls."""
+        if self._shared_cache is None:
+            return []
+        return self._shared_cache.get_resampled_candles(
+            key, interval_min=interval_min, trade_date=trade_date, fallback_latest_date=True
+        )
 
     def _parse_candle_response(self, resp: dict) -> list[dict]:
         """
@@ -550,11 +848,22 @@ class DhanDataClient:
         return self.get_historical_data(instrument_token, from_date, to_date, "day")
 
     def get_intraday_candles(
-        self, instrument_token: int, interval: str = "5minute"
+        self,
+        instrument_token: int,
+        interval: str = "5minute",
+        symbol_key: Optional[str] = None,
     ) -> list[dict]:
-        """Fetch today's intraday candles."""
-        today = datetime.now().replace(hour=9, minute=15, second=0)
-        return self.get_historical_data(instrument_token, today, datetime.now(), interval)
+        """Fetch today's intraday candles (from local 1m bars or shared cache)."""
+        now_ist = datetime.now(IST)
+        today_open = now_ist.replace(hour=9, minute=15, second=0, microsecond=0)
+        minute_interval = int(str(interval).replace("minute", ""))
+        return self._fetch_intraday(
+            str(instrument_token),
+            today_open,
+            now_ist,
+            minute_interval,
+            symbol_key=symbol_key,
+        )
 
     # ─── INSTRUMENTS ───
 

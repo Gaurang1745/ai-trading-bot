@@ -58,6 +58,12 @@ class DeepDiveAssembler:
                 daily_df=pack.daily_df,
                 ltp=pack.ltp,
                 avg_daily_vol=avg_vol,
+                official_vwap=pack.average_price,
+                buy_quantity=pack.buy_quantity,
+                sell_quantity=pack.sell_quantity,
+                upper_circuit=pack.upper_circuit_limit,
+                lower_circuit=pack.lower_circuit_limit,
+                live_volume=pack.volume,
             )
         except Exception as e:
             logger.debug(f"Intraday analytics failed for {symbol}: {e}")
@@ -72,13 +78,13 @@ class DeepDiveAssembler:
             # Daily candles (last N sessions)
             "daily_candles": self._format_daily_candles(pack),
 
-            # Intraday 5-min candles (latest 24 bars = 2h) + full intraday analytics (VWAP bands, ORB, CPR, 5m/15m indicators)
+            # Intraday 5-min candles (latest 24 bars = 2h) + full intraday analytics (VWAP bands, ORB, CPR, 5m/15m/30m/60m)
             "intraday_candles": self._format_intraday_candles(pack),
             "intraday_analytics": intraday_analytics,
 
             # Technical indicators
             "indicators": pack.indicators,
-            "vwap": pack.vwap or (intraday_analytics.get("vwap_bands") or {}).get("vwap"),
+            "vwap": pack.average_price or pack.vwap or (intraday_analytics.get("vwap_bands") or {}).get("vwap"),
 
             # Key levels
             "levels": pack.levels,
@@ -100,7 +106,7 @@ class DeepDiveAssembler:
 
     def _format_price_data(self, pack: StockDataPack) -> dict:
         """Format current price data for the prompt."""
-        return {
+        data = {
             "ltp": pack.ltp,
             "change_pct": pack.change_pct,
             "abs_change": round(pack.ltp - pack.prev_close, 2) if pack.prev_close else 0,
@@ -116,6 +122,15 @@ class DeepDiveAssembler:
             "high_52w": pack.range_52w.get("high_52w", 0),
             "low_52w": pack.range_52w.get("low_52w", 0),
         }
+        if pack.average_price > 0:
+            data["official_vwap"] = round(pack.average_price, 2)
+        if pack.buy_quantity > 0 and pack.sell_quantity > 0:
+            data["buy_sell_ratio"] = round(pack.buy_quantity / pack.sell_quantity, 2)
+        if pack.upper_circuit_limit > 0:
+            data["upper_circuit_limit"] = round(pack.upper_circuit_limit, 2)
+        if pack.lower_circuit_limit > 0:
+            data["lower_circuit_limit"] = round(pack.lower_circuit_limit, 2)
+        return data
 
     def _format_daily_candles(self, pack: StockDataPack) -> list[dict]:
         """Format daily candles for the prompt (last N sessions, newest first)."""

@@ -135,7 +135,37 @@ class TradingToolbox:
         macro = self.macro_fetcher.get_macro_snapshot() if self.macro_fetcher else {}
         premarket = self._load_today_premarket_brief()
 
-        return {
+        # Compact Nifty 50 & BankNifty 15m intraday bars (0 Dhan calls — read from shared 1m bars)
+        index_intraday: dict[str, dict] = {}
+        if self.data_client and hasattr(self.data_client, "get_index_intraday_candles"):
+            for idx_key, label in (("NSE:NIFTY 50", "NIFTY 50"), ("NSE:NIFTY BANK", "NIFTY BANK")):
+                try:
+                    bars = self.data_client.get_index_intraday_candles(idx_key, interval_min=15)
+                    if bars:
+                        hi = max(b["high"] for b in bars)
+                        lo = min(b["low"] for b in bars)
+                        last_c = bars[-1]["close"]
+                        rng = hi - lo
+                        index_intraday[label] = {
+                            "session_open": round(bars[0]["open"], 2),
+                            "session_high": round(hi, 2),
+                            "session_low": round(lo, 2),
+                            "pos_in_range_pct": round((last_c - lo) / rng * 100, 1) if rng > 0 else 50.0,
+                            "bars_15m": [
+                                {
+                                    "t": b["date"].strftime("%H:%M") if hasattr(b["date"], "strftime") else str(b["date"])[11:16],
+                                    "o": round(b["open"], 2),
+                                    "h": round(b["high"], 2),
+                                    "l": round(b["low"], 2),
+                                    "c": round(b["close"], 2),
+                                }
+                                for b in bars[-8:]
+                            ],
+                        }
+                except Exception:
+                    pass
+
+        overview = {
             "timestamp": now.strftime("%Y-%m-%d %H:%M:%S IST"),
             "indices": indices,
             "market_breadth": breadth,
@@ -145,6 +175,9 @@ class TradingToolbox:
             "premarket_brief": premarket,
             "upcoming_events_today": self._query_upcoming_events(days_ahead=1),
         }
+        if index_intraday:
+            overview["index_intraday"] = index_intraday
+        return overview
 
     def scan_universe(
         self,
@@ -213,6 +246,15 @@ class TradingToolbox:
                     row_item["day_high"] = round(d_high, 2)
                     row_item["day_low"] = round(d_low, 2)
                     row_item["range_pos_pct"] = range_pos_pct
+                if pack:
+                    if pack.average_price > 0:
+                        row_item["price_vs_vwap_pct"] = round(
+                            (ltp - pack.average_price) / pack.average_price * 100, 2
+                        )
+                    if pack.buy_quantity > 0 and pack.sell_quantity > 0:
+                        row_item["buy_sell_ratio"] = round(
+                            pack.buy_quantity / pack.sell_quantity, 2
+                        )
                 if sort_by == "day_high_breakout":
                     if d_high > 0 and range_pos_pct >= 85.0 and row_item["change_pct"] > 0.5:
                         items.append(row_item)
@@ -251,27 +293,53 @@ class TradingToolbox:
         if not sym:
             return {"error": "symbol is required"}
 
-        # Refresh fresh live LTP first so the agent NEVER sees a stale price
+        # Refresh fresh live quote (LTP + volume + VWAP + depth + circuit limits) so the agent NEVER sees stale data
         live_ltp = 0.0
+        live_quote: dict = {}
         quote_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S IST")
         if self.data_client:
             try:
                 key = f"{exch}:{sym}"
-                q = self.data_client.get_ltp([key])
+                q = self.data_client.get_quote([key]) if hasattr(self.data_client, "get_quote") else {}
+                if not isinstance(q, dict) or key not in q:
+                    q = self.data_client.get_ltp([key])
                 if isinstance(q, dict) and key in q:
-                    live_ltp = float(q[key].get("last_price", 0) or 0)
+                    live_quote = q[key] or {}
+                    live_ltp = float(live_quote.get("last_price", 0) or 0)
                     if self.portfolio_state is not None:
                         if not hasattr(self.portfolio_state, "_last_quotes"):
                             self.portfolio_state._last_quotes = {}
-                        self.portfolio_state._last_quotes[key] = q[key]
+                        self.portfolio_state._last_quotes[key] = live_quote
             except Exception as e:
-                logger.debug(f"Live LTP refresh failed for {sym}: {e}")
+                logger.debug(f"Live quote refresh failed for {sym}: {e}")
 
         if self.warehouse:
             try:
                 pack = self.warehouse.ensure_loaded(sym, exch)
-                if pack is not None and live_ltp > 0:
-                    pack.ltp = live_ltp
+                if pack is not None:
+                    if live_ltp > 0:
+                        pack.ltp = live_ltp
+                    if live_quote:
+                        ohlc = live_quote.get("ohlc") or {}
+                        if ohlc.get("open"):
+                            pack.day_open = float(ohlc["open"])
+                        if ohlc.get("high"):
+                            pack.day_high = float(ohlc["high"])
+                        if ohlc.get("low"):
+                            pack.day_low = float(ohlc["low"])
+                        if live_quote.get("volume"):
+                            pack.volume = int(live_quote["volume"])
+                        if live_quote.get("average_price"):
+                            pack.average_price = float(live_quote["average_price"])
+                            pack.vwap = pack.average_price
+                        if live_quote.get("buy_quantity"):
+                            pack.buy_quantity = int(live_quote["buy_quantity"])
+                        if live_quote.get("sell_quantity"):
+                            pack.sell_quantity = int(live_quote["sell_quantity"])
+                        if live_quote.get("upper_circuit_limit"):
+                            pack.upper_circuit_limit = float(live_quote["upper_circuit_limit"])
+                        if live_quote.get("lower_circuit_limit"):
+                            pack.lower_circuit_limit = float(live_quote["lower_circuit_limit"])
             except Exception as e:
                 logger.debug(f"ensure_loaded failed for {sym}: {e}")
 

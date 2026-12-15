@@ -293,6 +293,33 @@ class Orchestrator:
     def _init_data_client(self):
         logger.info("Step 1: Initializing Dhan data client...")
         try:
+            data_cfg = self.config.get("data", {}) or {}
+            local_reader_only = bool(data_cfg.get("local_reader_only", False))
+            sync_service_url = str(data_cfg.get("sync_service_url", "") or "")
+            raw_cache_path = data_cfg.get("shared_cache_path", os.path.join("data", "shared_market_cache.db"))
+            shared_cache_path = (
+                raw_cache_path
+                if (not raw_cache_path or os.path.isabs(raw_cache_path))
+                else os.path.join(self._project_root, raw_cache_path)
+            )
+            instruments_csv = os.path.join(self._project_root, "data", "instruments_cache.csv")
+
+            if local_reader_only:
+                self.data_client = DhanDataClient(
+                    client_id="",
+                    access_token="",
+                    notifier=self.notifier,
+                    shared_cache_path=shared_cache_path or None,
+                    local_reader_only=True,
+                    sync_service_url=sync_service_url,
+                    instruments_cache_path=instruments_csv,
+                )
+                logger.info(
+                    f"Dhan data client initialized in LOCAL-READER mode "
+                    f"(cache={shared_cache_path}, backfill={sync_service_url or 'none'}, 0 direct Dhan calls)"
+                )
+                return
+
             dhan_config = self.config.get("dhan", {})
             client_id = dhan_config.get("client_id", "")
             pin = dhan_config.get("pin", "")
@@ -310,19 +337,14 @@ class Orchestrator:
                 fallback_token=fallback_token,
             )
             access_token = self.dhan_auth.get_token()
-            data_cfg = self.config.get("data", {}) or {}
-            raw_cache_path = data_cfg.get("shared_cache_path", os.path.join("data", "shared_market_cache.db"))
-            shared_cache_path = (
-                raw_cache_path
-                if (not raw_cache_path or os.path.isabs(raw_cache_path))
-                else os.path.join(self._project_root, raw_cache_path)
-            )
             self.data_client = DhanDataClient(
                 client_id=client_id,
                 access_token=access_token,
                 notifier=self.notifier,
                 shared_cache_path=shared_cache_path or None,
                 token_file=token_file,
+                local_reader_only=False,
+                instruments_cache_path=instruments_csv,
             )
             logger.info("Dhan data client initialized")
         except Exception as e:
@@ -434,7 +456,11 @@ class Orchestrator:
         self.mcp_server.write_mcp_config(self._agent_workspace)
 
     def _build_universe(self) -> list[str]:
-        if self.data_client:
+        local_reader_only = bool((self.config.get("data", {}) or {}).get("local_reader_only", False))
+        if local_reader_only:
+            if not self.instruments.load_cache():
+                logger.warning("Local-reader mode: instruments_cache.csv not found yet (start market-data-sync first)")
+        elif self.data_client:
             try:
                 self.instruments.refresh_instruments()
             except Exception as e:
@@ -835,15 +861,16 @@ class Orchestrator:
         """Start APScheduler with all v2 hybrid cadence + deterministic jobs."""
         self._scheduler = BackgroundScheduler(timezone="Asia/Kolkata")
 
-        # Daily Dhan TOTP token refresh: primary bot refreshes at 06:30,
-        # secondary bots reload the shared token file at 06:35 so they never invalidate primary's token.
-        owns_token_refresh = bool(self.config.get("data", {}).get("owns_dhan_token_refresh", True))
-        tok_min = 30 if owns_token_refresh else 35
-        self._scheduler.add_job(
-            self._run_token_refresh,
-            CronTrigger(hour=6, minute=tok_min, timezone="Asia/Kolkata"),
-            id="dhan_token_refresh", replace_existing=True,
-        )
+        # Daily Dhan TOTP token refresh: skipped when local_reader_only=true (market-data-sync owns 06:30 refresh)
+        data_cfg = self.config.get("data", {}) or {}
+        if not bool(data_cfg.get("local_reader_only", False)):
+            owns_token_refresh = bool(data_cfg.get("owns_dhan_token_refresh", True))
+            tok_min = 30 if owns_token_refresh else 35
+            self._scheduler.add_job(
+                self._run_token_refresh,
+                CronTrigger(hour=6, minute=tok_min, timezone="Asia/Kolkata"),
+                id="dhan_token_refresh", replace_existing=True,
+            )
 
         # 07:15 Morning Antigravity auth & quota health check
         self._scheduler.add_job(

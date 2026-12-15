@@ -304,17 +304,53 @@ class IndicatorEngine:
         daily_df: Optional[pd.DataFrame] = None,
         ltp: float = 0.0,
         avg_daily_vol: float = 0.0,
+        official_vwap: float = 0.0,
+        buy_quantity: int = 0,
+        sell_quantity: int = 0,
+        upper_circuit: float = 0.0,
+        lower_circuit: float = 0.0,
+        live_volume: int = 0,
     ) -> dict:
         """
-        Compute institutional intraday perception pack from 5-min bars + daily history:
-          - VWAP + ±1σ / ±2σ VWAP bands
+        Compute institutional intraday perception pack from 5-min bars + live quote + daily history:
+          - VWAP + ±1σ / ±2σ VWAP bands (+ official NSE tick-weighted VWAP when available)
+          - Order book imbalance (total buy vs sell depth qty) & circuit-limit proximity
           - Opening Range (OR15: 09:15-09:30, OR30: 09:15-09:45)
           - Classic Pivot Points & Central Pivot Range (CPR: TC, Pivot, BC, width %)
           - Previous Day High/Low/Close (PDH/PDL/PDC) & Session High/Low/Range position
-          - 5-min indicators + resampled 15-min bars & indicators
+          - 5m, 15m, 30m, and 60m (hourly) NSE-aligned indicators & candles (0 extra API calls)
           - Time-of-day adjusted relative volume (tod_rvol)
         """
         result: dict = {}
+
+        # 0. Live quote microstructure (available even before first 5-min candle closes)
+        px_live = float(ltp or 0.0)
+        if buy_quantity > 0 and sell_quantity > 0:
+            result["order_book_imbalance"] = {
+                "buy_qty": int(buy_quantity),
+                "sell_qty": int(sell_quantity),
+                "buy_sell_ratio": round(buy_quantity / sell_quantity, 2),
+            }
+        if upper_circuit > 0 or lower_circuit > 0:
+            cl: dict = {}
+            if upper_circuit > 0:
+                cl["upper"] = round(float(upper_circuit), 2)
+                if px_live > 0:
+                    cl["dist_to_uc_pct"] = round((upper_circuit - px_live) / px_live * 100, 2)
+            if lower_circuit > 0:
+                cl["lower"] = round(float(lower_circuit), 2)
+                if px_live > 0:
+                    cl["dist_to_lc_pct"] = round((px_live - lower_circuit) / px_live * 100, 2)
+            result["circuit_limits"] = cl
+        if official_vwap and official_vwap > 0:
+            result["vwap_bands"] = {
+                "vwap": round(float(official_vwap), 2),
+                "official_vwap": round(float(official_vwap), 2),
+                "price_vs_vwap_pct": (
+                    round((px_live - official_vwap) / official_vwap * 100, 2)
+                    if px_live > 0 else 0.0
+                ),
+            }
 
         # 1. Classic Pivots & CPR from most recent completed daily candle
         if daily_df is not None and not daily_df.empty:
@@ -368,15 +404,16 @@ class IndicatorEngine:
                 "bars_5m": len(df),
             }
 
-            # 2. VWAP + ±1σ / ±2σ VWAP Bands
+            # 2. VWAP + ±1σ / ±2σ VWAP Bands (anchor to official NSE tick-weighted VWAP when present)
             tp = (df["high"].astype(float) + df["low"].astype(float) + df["close"].astype(float)) / 3.0
             vol = df["volume"].astype(float).clip(lower=0.0)
             cum_vol = float(vol.sum())
             if cum_vol > 0:
-                vwap = float((tp * vol).sum() / cum_vol)
+                bar_vwap = float((tp * vol).sum() / cum_vol)
+                vwap = float(official_vwap) if (official_vwap and official_vwap > 0) else bar_vwap
                 var = float(((tp - vwap) ** 2 * vol).sum() / cum_vol)
                 std = var ** 0.5
-                result["vwap_bands"] = {
+                vb = {
                     "vwap": round(vwap, 2),
                     "upper_1sd": round(vwap + std, 2),
                     "lower_1sd": round(vwap - std, 2),
@@ -384,6 +421,9 @@ class IndicatorEngine:
                     "lower_2sd": round(vwap - 2 * std, 2),
                     "price_vs_vwap_pct": round((px - vwap) / vwap * 100, 2) if vwap > 0 and px > 0 else 0.0,
                 }
+                if official_vwap and official_vwap > 0:
+                    vb["official_vwap"] = round(float(official_vwap), 2)
+                result["vwap_bands"] = vb
 
             # 3. Opening Range (OR15: first 3 5-min bars, OR30: first 6 5-min bars)
             or15 = df.iloc[: min(3, len(df))]
@@ -407,26 +447,30 @@ class IndicatorEngine:
                 "pos_vs_or30": _or_pos(px, or30_h, or30_l),
             }
 
-            # 4. Time-of-day adjusted relative volume
-            if avg_daily_vol and avg_daily_vol > 0 and cum_vol > 0:
+            # 4. Time-of-day adjusted relative volume (prefer live cumulative exchange volume when larger)
+            eff_vol = max(cum_vol, float(live_volume or 0))
+            if avg_daily_vol and avg_daily_vol > 0 and eff_vol > 0:
                 mins_elapsed = max(5.0, len(df) * 5.0)
                 exp_frac = self._expected_nse_volume_fraction(mins_elapsed)
                 exp_vol = avg_daily_vol * exp_frac
                 if exp_vol > 0:
-                    result["tod_rvol"] = round(cum_vol / exp_vol, 2)
+                    result["tod_rvol"] = round(eff_vol / exp_vol, 2)
 
             # 5. 5-minute indicators
             result["indicators_5m"] = self._compute_tf_indicators(df)
 
-            # 6. Resample 5-min bars -> 15-min bars & compute 15-min indicators (0 extra API calls)
+            # 6. Resample 5m bars -> 15m, 30m, 60m aligned to NSE 09:15 IST open (0 extra API calls)
             df_idx = df.set_index("date")
-            df_15m = df_idx.resample("15min", label="left", closed="left").agg({
+            agg_spec = {
                 "open": "first",
                 "high": "max",
                 "low": "min",
                 "close": "last",
                 "volume": "sum",
-            }).dropna(subset=["open", "close"]).reset_index()
+            }
+            df_15m = df_idx.resample(
+                "15min", label="left", closed="left", origin="start_day", offset="15min"
+            ).agg(agg_spec).dropna(subset=["open", "close"]).reset_index()
             if not df_15m.empty:
                 result["indicators_15m"] = self._compute_tf_indicators(df_15m)
                 bars_15m = []
@@ -440,6 +484,30 @@ class IndicatorEngine:
                         "vol_l": round(float(row["volume"]) / 1e5, 2),
                     })
                 result["candles_15m"] = bars_15m
+
+            df_30m = df_idx.resample(
+                "30min", label="left", closed="left", origin="start_day", offset="15min"
+            ).agg(agg_spec).dropna(subset=["open", "close"]).reset_index()
+            if len(df_30m) >= 3:
+                result["indicators_30m"] = self._compute_tf_indicators(df_30m)
+
+            df_60m = df_idx.resample(
+                "60min", label="left", closed="left", origin="start_day", offset="15min"
+            ).agg(agg_spec).dropna(subset=["open", "close"]).reset_index()
+            if not df_60m.empty:
+                if len(df_60m) >= 3:
+                    result["indicators_60m"] = self._compute_tf_indicators(df_60m)
+                result["candles_60m"] = [
+                    {
+                        "time": str(row["date"])[11:16],
+                        "o": round(float(row["open"]), 2),
+                        "h": round(float(row["high"]), 2),
+                        "l": round(float(row["low"]), 2),
+                        "c": round(float(row["close"]), 2),
+                        "vol_l": round(float(row["volume"]) / 1e5, 2),
+                    }
+                    for _, row in df_60m.tail(7).iterrows()
+                ]
 
         except Exception as e:
             logger.debug(f"compute_intraday_analytics failed: {e}")

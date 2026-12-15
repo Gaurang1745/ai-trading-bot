@@ -112,8 +112,9 @@ class LLMInteractionLogger:
         for subdir in ["system", "prompts", "responses"]:
             os.makedirs(os.path.join(self.llm_dir, subdir), exist_ok=True)
 
-        # Load pricing
-        self.pricing = config.get("llm_pricing", DEFAULT_LLM_PRICING)
+        # Load pricing: merge config overrides on top of defaults so subscription
+        # fallback models (e.g. claude-opus-5-5, claude-sonnet-5-5) always resolve cleanly.
+        self.pricing = {**DEFAULT_LLM_PRICING, **(config.get("llm_pricing") or {})}
 
     def _get_call_dir(self, call_id: str, call_type: str) -> str:
         """

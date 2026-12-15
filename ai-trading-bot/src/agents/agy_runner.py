@@ -14,6 +14,7 @@ with a single unified harness over `agy` headless mode:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -475,6 +476,8 @@ class AgyAgentRunner:
         self._role_settings_cache: dict[str, str] = {}
         self._role_prompt_cache: dict[str, str] = {}
         self._failover_notified_dates: set[str] = set()
+        self._transient_notified_dates: set[str] = set()
+        self._consecutive_transient_failures: int = 0
 
     def should_prefer_claude_fallback(self) -> tuple[bool, str]:
         """Return (True, reason) when Claude Code fallback should be used instead of `agy`."""
@@ -497,9 +500,64 @@ class AgyAgentRunner:
             return True, f"agy Gemini quota {min_pct}% <= {self.quota_failover_pct}% failover threshold"
         return False, ""
 
-    def _notify_failover_once(self, reason: str) -> None:
-        """Send at most one failover notification per trading date."""
+    @staticmethod
+    def _classify_failover_kind(run: AgyAgentRun) -> str:
+        """Distinguish quota/auth exhaustion from a single-turn timeout or transient CLI error."""
+        if run.status == "EXHAUSTED":
+            return "quota"
+        low = (run.error_message or "").lower()
+        if any(tok in low for tok in ("quota", "exhausted", "rate limit", "auth", "unauthorized", "login")):
+            return "quota"
+        return "transient"
+
+    def _turn_mutated_orders(self, started_at: datetime) -> list[dict]:
+        """Return any trades/orders recorded in DB since `started_at` (guards against double-replaying a timed-out PM turn)."""
+        if not self.db:
+            return []
+        try:
+            rows = self.db.fetchall(
+                "SELECT id, symbol, transaction_type, quantity, product, status "
+                "FROM trades WHERE timestamp >= ? ORDER BY id ASC",
+                (started_at.strftime("%Y-%m-%d %H:%M:%S"),),
+            )
+            return [dict(r) for r in (rows or [])]
+        except Exception:
+            return []
+
+    def _notify_failover_once(self, reason: str, kind: str = "quota") -> None:
+        """
+        Send at most one failover notification per trading date.
+          - kind='quota': immediate once-per-day email + Telegram alert on quota/auth exhaustion.
+          - kind='transient': single-turn timeout/CLI error while Gemini quota is healthy;
+            logs warning on first occurrence and only emails on >=2 consecutive transient failures
+            under a distinct non-quota subject so the operator is never misled.
+        """
         today = datetime.now().strftime("%Y-%m-%d")
+        if kind != "quota":
+            self._consecutive_transient_failures += 1
+            if self._consecutive_transient_failures < 2:
+                logger.warning(
+                    f"Single-turn agy transient fallback ({reason}); Gemini quota healthy — "
+                    f"suppressing quota failover email."
+                )
+                return
+            if today in self._transient_notified_dates:
+                return
+            self._transient_notified_dates.add(today)
+            msg = (
+                f"Repeated transient Antigravity CLI turn failures ({self._consecutive_transient_failures} in a row); "
+                f"falling back affected turn(s) to Claude Code CLI.\n"
+                f"Note: Gemini quota is NOT exhausted — next turn will still attempt Gemini 4 Neon.\n"
+                f"Latest reason: {reason}"
+            )
+            logger.warning(msg)
+            if self.email_notifier:
+                try:
+                    self.email_notifier.send_email("[AI Trading Bot] Transient Turn Fallback -> Claude Code", msg)
+                except Exception:
+                    pass
+            return
+
         if today in self._failover_notified_dates:
             return
         self._failover_notified_dates.add(today)
@@ -766,32 +824,50 @@ class AgyAgentRunner:
 
         # Reactive failover if agy hit quota/error/timeout mid-run
         if run.status != "SUCCESS" and self.claude_fallback_enabled:
-            fail_reason = f"agy '{agent_name}' returned {run.status}: {(run.error_message or '')[:160]}"
-            logger.warning(f"{fail_reason} — failing over to Claude Code CLI")
-            self._notify_failover_once(fail_reason)
-            fb_run = self._run_claude_once(
-                agent_name=agent_name,
-                prompt=prompt,
-                json_schema=json_schema,
-                timeout_seconds=timeout_seconds,
-                trigger_reason=trigger_reason,
-                persist_session=False,
+            mutated = (
+                self._turn_mutated_orders(run.started_at)
+                if run.status == "TIMEOUT" and agent_name == "portfolio-manager"
+                else []
             )
-            if fb_run.status == "SUCCESS":
-                self.circuit_breaker.record_success()
-                self._record_run(fb_run, prompt, call_type=call_type or agent_name.upper())
-                logger.info(
-                    f"ClaudeAgent fallback '{agent_name}' succeeded: ({fb_run.duration_seconds:.1f}s, "
-                    f"model={fb_run.model}, tools={fb_run.tool_calls_count})"
+            if mutated:
+                syms = ", ".join(f"{m.get('transaction_type')} {m.get('symbol')} x{m.get('quantity')}" for m in mutated[:5])
+                logger.warning(
+                    f"agy '{agent_name}' timed out AFTER already executing {len(mutated)} order(s) ({syms}); "
+                    f"skipping Claude replay to avoid duplicate trades."
                 )
+                run.error_message = (
+                    f"{run.error_message or 'Timed out'}; skipped Claude replay "
+                    f"(already executed: {syms})"
+                )[:500]
+            else:
+                fail_kind = self._classify_failover_kind(run)
+                fail_reason = f"agy '{agent_name}' returned {run.status}: {(run.error_message or '')[:160]}"
+                logger.warning(f"{fail_reason} — failing over to Claude Code CLI (kind={fail_kind})")
+                self._notify_failover_once(fail_reason, kind=fail_kind)
+                fb_run = self._run_claude_once(
+                    agent_name=agent_name,
+                    prompt=prompt,
+                    json_schema=json_schema,
+                    timeout_seconds=timeout_seconds,
+                    trigger_reason=trigger_reason,
+                    persist_session=False,
+                )
+                if fb_run.status == "SUCCESS":
+                    self.circuit_breaker.record_success()
+                    self._record_run(fb_run, prompt, call_type=call_type or agent_name.upper())
+                    logger.info(
+                        f"ClaudeAgent fallback '{agent_name}' succeeded: ({fb_run.duration_seconds:.1f}s, "
+                        f"model={fb_run.model}, tools={fb_run.tool_calls_count})"
+                    )
+                    return fb_run
+                # Both failed — record failure and return fallback error context
+                fb_run.error_message = f"agy({run.error_message}) | claude({fb_run.error_message})"[:500]
+                self.circuit_breaker.record_failure(fb_run.error_message)
+                self._record_run(fb_run, prompt, call_type=call_type or agent_name.upper())
                 return fb_run
-            # Both failed — record failure and return fallback error context
-            fb_run.error_message = f"agy({run.error_message}) | claude({fb_run.error_message})"[:500]
-            self.circuit_breaker.record_failure(fb_run.error_message)
-            self._record_run(fb_run, prompt, call_type=call_type or agent_name.upper())
-            return fb_run
 
         if run.status == "SUCCESS":
+            self._consecutive_transient_failures = 0
             self.circuit_breaker.record_success()
         else:
             self.circuit_breaker.record_failure(run.error_message or run.status)
@@ -1131,7 +1207,7 @@ class AgyPersistentSession:
         self._claude_session_id: str = ""
         self._claude_session_date: Optional[str] = None
         self._claude_turns_used: int = 0
-        self._token_mtime_at_start: Optional[float] = None
+        self._auth_fingerprint_at_start: Optional[str] = None
 
     def _ask_claude(self, prompt: str, trigger_reason: str, call_type: str) -> AgyAgentRun:
         """Execute a persistent PM turn on Claude Code CLI using `--resume <session_id>`."""
@@ -1182,18 +1258,18 @@ class AgyPersistentSession:
 
     def _ensure_started(self) -> None:
         today = datetime.now().strftime("%Y-%m-%d")
-        token_mtime = self._auth_token_mtime()
+        auth_fp = self._auth_account_fingerprint()
         needs_restart = (
             self._proc is None
             or self._proc.poll() is not None
             or self._session_date != today
             or self._turns_used >= self.max_turns
-            or token_mtime != self._token_mtime_at_start
+            or auth_fp != self._auth_fingerprint_at_start
         )
         if not needs_restart:
             return
-        if self._proc is not None and token_mtime != self._token_mtime_at_start:
-            logger.info("Antigravity login changed since session start; restarting warm agy session on new account")
+        if self._proc is not None and auth_fp != self._auth_fingerprint_at_start:
+            logger.info("Antigravity account changed since session start; restarting warm agy session on new account")
 
         self.close()
         settings_file = self.runner._get_role_settings_file(self.agent_name)
@@ -1220,16 +1296,33 @@ class AgyPersistentSession:
         self._session_date = today
         self._turns_used = 0
         self._conversation_id = ""
-        self._token_mtime_at_start = token_mtime
+        self._auth_fingerprint_at_start = auth_fp
         self._prev_usage = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0}
 
     @staticmethod
-    def _auth_token_mtime() -> Optional[float]:
-        """mtime of the agy OAuth token file; changes when the user re-logs into another account."""
-        path = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "antigravity-oauth-token")
+    def _auth_account_fingerprint(token_path: Optional[str] = None) -> Optional[str]:
+        """
+        Stable fingerprint of the signed-in Antigravity account (`id_token_email` +
+        hashed `refresh_token`). Unlike file `mtime`, this stays unchanged when `agy`
+        auto-refreshes its short-lived OAuth `access_token` mid-day, and ONLY changes
+        when the user actually logs into a different Google account.
+        """
+        path = token_path or os.path.join(
+            os.path.expanduser("~"), ".gemini", "antigravity-cli", "antigravity-oauth-token"
+        )
         try:
-            return os.path.getmtime(path)
-        except OSError:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return None
+            email = str(raw.get("id_token_email") or "").strip().lower()
+            tok = raw.get("token") if isinstance(raw.get("token"), dict) else {}
+            refresh_tok = str(tok.get("refresh_token") or "")
+            if not email and not refresh_tok:
+                return None
+            rt_hash = hashlib.sha256(refresh_tok.encode("utf-8")).hexdigest()[:16] if refresh_tok else ""
+            return f"{email}|{rt_hash}"
+        except Exception:
             return None
 
     def ask(self, prompt: str, trigger_reason: str = "scheduled", call_type: str = "TRADING_DECISION") -> AgyAgentRun:
@@ -1320,6 +1413,7 @@ class AgyPersistentSession:
                     self._claude_turns_used = 0
                     run.status = "SUCCESS"
                     run.exit_code = 0
+                    self.runner._consecutive_transient_failures = 0
                     self.runner.circuit_breaker.record_success()
                 elif timed_out:
                     run.status = "TIMEOUT"
@@ -1339,10 +1433,30 @@ class AgyPersistentSession:
                 self._close_agy_proc()
 
             if run.status != "SUCCESS" and self.runner.claude_fallback_enabled:
-                fail_reason = f"Persistent agy '{self.agent_name}' returned {run.status}: {(run.error_message or '')[:160]}"
-                logger.warning(f"{fail_reason} — failing over turn to Claude Code CLI")
-                self.runner._notify_failover_once(fail_reason)
-                return self._ask_claude(prompt, trigger_reason=trigger_reason, call_type=call_type)
+                mutated = (
+                    self.runner._turn_mutated_orders(run.started_at)
+                    if run.status == "TIMEOUT" and self.agent_name == "portfolio-manager"
+                    else []
+                )
+                if mutated:
+                    syms = ", ".join(
+                        f"{m.get('transaction_type')} {m.get('symbol')} x{m.get('quantity')}"
+                        for m in mutated[:5]
+                    )
+                    logger.warning(
+                        f"Persistent agy '{self.agent_name}' timed out AFTER already executing "
+                        f"{len(mutated)} order(s) ({syms}); skipping Claude replay to prevent duplicate trades."
+                    )
+                    run.error_message = (
+                        f"{run.error_message or 'Timed out'}; skipped Claude replay "
+                        f"(already executed: {syms})"
+                    )[:500]
+                else:
+                    fail_kind = self.runner._classify_failover_kind(run)
+                    fail_reason = f"Persistent agy '{self.agent_name}' returned {run.status}: {(run.error_message or '')[:160]}"
+                    logger.warning(f"{fail_reason} — failing over turn to Claude Code CLI (kind={fail_kind})")
+                    self.runner._notify_failover_once(fail_reason, kind=fail_kind)
+                    return self._ask_claude(prompt, trigger_reason=trigger_reason, call_type=call_type)
 
             if run.status != "SUCCESS":
                 self.runner.circuit_breaker.record_failure(run.error_message or run.status)
