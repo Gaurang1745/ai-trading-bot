@@ -263,6 +263,11 @@ class Orchestrator:
         logger.info("Step 4: Booting data warehouse...")
         sector_map = self._load_sector_map()
         self.warehouse.boot(universe, sector_map)
+        if bool((self.config.get("data", {}) or {}).get("local_reader_only", False)) and universe:
+            try:
+                self.warehouse.refresh_quotes(universe)
+            except Exception as e:
+                logger.debug(f"Initial local quote warm-up skipped: {e}")
         if self.guardrails and sector_map:
             self.guardrails.set_sector_map(sector_map)
 

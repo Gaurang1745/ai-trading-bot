@@ -1,0 +1,193 @@
+# AI Trading Bot — Experiment 3C: Claude YOLO Intraday 5x (Claude Opus 5.6, Max Effort, Unconstrained)
+# Strictly single-provider Claude (Anthropic Max subscription), full 5x MIS firepower (up to 500% single/gross),
+# zero artificial allocation/sector/R:R/confidence/event/daily-loss guardrails, real Zerodha charges.
+
+experiment:
+  id: "claude_yolo"
+  name: "Exp 3C: Claude YOLO 5x"
+  email_tag: "[Claude-YOLO]"
+  start_date: "2026-12-23"
+  duration_days: 180
+  starting_capital: 1000000  # ₹10 lakh (5x MIS leverage -> up to ₹50L buying power)
+
+paths:
+  playbook: "config/playbook_claude_yolo.yaml"
+  risk_config: "src/agents/risk_config_claude_yolo.yaml"
+  agent_workspace: "~/.trading-workspaces/claude_yolo"
+  agent_prompts_src: "runtime/yolo/.agents/agents"
+  outputs_dir: "src/agents/outputs_claude_yolo"
+
+agent_runner:
+  provider: "claude"
+  pm_persistent_session: true
+  pm_max_turns_per_session: 14
+  pm_turn_timeout_seconds: 660
+
+claude:
+  binary: "claude"
+  default_model: "claude-opus-5-6"
+  effort: "max"
+  models:
+    portfolio-manager: "claude-opus-5-6"
+    premarket-analyst: "claude-opus-5-6"
+    stock-researcher: "claude-opus-5-6"
+    risk-critic: "claude-opus-5-6"
+    strategy-reviewer: "claude-opus-5-6"
+
+claude_fallback:
+  enabled: false
+
+data:
+  shared_cache_path: "data/shared_market_cache.db"
+  local_reader_only: true
+  sync_service_url: "http://127.0.0.1:8770"
+  refresh_daily_cache_at_eod: false
+  owns_dhan_token_refresh: false
+
+trading:
+  mode: "PAPER"
+  exchanges: ["NSE", "BSE"]
+  products: ["MIS"]
+  max_position_pct: 5.00
+  max_mis_position_pct: 5.00
+  max_mis_gross_pct: 5.00
+  mis_leverage: 5.0
+  max_sector_pct: 5.00
+  max_deployed_pct: 1.00
+  min_cash_buffer_pct: 0.005
+  min_mis_cash_buffer_pct: 0.005
+  max_cnc_hold_days: 1
+  unwind_phase_days: 1
+  min_stock_price: 10
+  min_daily_volume_cr: 1.0
+  no_new_mis_after: "14:35"
+  mis_squareoff_start: "15:00"
+  mis_squareoff_hard_deadline: "15:10"
+  mis_emergency_market_close: "15:12"
+
+trailing_sl:
+  enabled: false
+  breakeven_at_pct: 0.05
+  trail_start_pct: 0.10
+  trail_gap_pct: 0.03
+
+risk:
+  daily_loss_limit_pct: 1.00
+  default_sl_pct: 0.05
+  min_sl_pct: 0.001
+  max_sl_pct: 0.25
+  min_confidence: 0.0
+  min_risk_reward: 0.0
+  max_risk_per_trade_pct: 5.00
+  max_ltp_deviation_pct: 0.10
+  min_trail_gap_pct: 0.001
+  min_mis_trail_gap_pct: 0.001
+  min_modify_delta_pct: 0.001
+  allow_same_session_reentry: true
+  allow_same_session_average_down: true
+  skip_event_gate: true
+  allow_widening_sl: true
+  event_trade_max_pct: 5.00
+  event_trade_min_confidence: 0.0
+
+resilience:
+  agy_safe_mode_timeout_min: 20
+  sl_health_check_interval_min: 5
+  duplicate_order_window_min: 1
+  daily_backup_enabled: true
+  backup_destination: "backups/"
+
+mcp:
+  host: "127.0.0.1"
+  port: 8773
+
+pipeline:
+  premarket_time_ist: "07:57"
+  eod_time_ist: "15:38"
+  strategy_daily_time_ist: "16:17"
+  strategy_weekly_time_ist: "10:15"
+  backup_time_ist: "16:38"
+  decision_schedule_ist:
+    - "09:23"
+    - "09:48"
+    - "10:13"
+    - "10:43"
+    - "11:13"
+    - "11:43"
+    - "12:13"
+    - "13:13"
+    - "14:03"
+    - "14:43"
+  top_movers_count: 25
+  top_per_sector_count: 3
+  gap_threshold_pct: 1.5
+  high_low_proximity_pct: 2.0
+
+events:
+  enabled: true
+  check_interval_minutes: 5
+  debounce_minutes: 10
+  max_event_wakeups_per_day: 4
+  held_move_trigger_pct: 2.0
+  nifty_move_trigger_pct: 0.8
+  risk_drawdown_trigger_pct: 99.0
+  risk_sector_trigger_pct: 999.0
+  risk_vix_spike_pct: 999.0
+  risk_critic_cooldown_minutes: 1440
+
+ai:
+  daily_candles_count: 10
+
+llm_pricing:
+  claude-opus-5-6:
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+    cache_read_per_1m: 0.0
+    cache_create_per_1m: 0.0
+
+dhan:
+  client_id: "${DHAN_CLIENT_ID}"
+  pin: "${DHAN_PIN}"
+  totp_secret: "${DHAN_TOTP_SECRET}"
+  access_token: "${DHAN_ACCESS_TOKEN}"
+
+telegram:
+  bot_token: "${TELEGRAM_BOT_TOKEN}"
+  chat_id: "${TELEGRAM_CHAT_ID}"
+
+email:
+  smtp_host: "${SMTP_HOST}"
+  smtp_port: "${SMTP_PORT}"
+  smtp_user: "${SMTP_USER}"
+  smtp_password: "${SMTP_PASSWORD}"
+  from_email: "${ALERT_EMAIL_FROM}"
+  to_email: "${ALERT_EMAIL_TO}"
+  use_tls: true
+
+database:
+  path: "data/claude_yolo_bot.db"
+
+backup:
+  enabled: true
+  local_dir: "backups/"
+  keep_local_days: 7
+
+logging:
+  level: "INFO"
+  log_dir: "logs_claude_yolo/"
+  save_prompts: true
+  save_responses: true
+
+etfs:
+  approved:
+    - NIFTYBEES
+    - BANKBEES
+    - GOLDBEES
+    - ITBEES
+    - PSUBNKBEES
+    - JUNIORBEES
+    - LIQUIDBEES
+    - CPSEETF
+    - SILVERBEES
+    - PHARMABEES
+    - MOM50

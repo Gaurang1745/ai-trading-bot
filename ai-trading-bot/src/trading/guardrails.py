@@ -94,6 +94,9 @@ class GuardrailEngine:
         self._min_mis_trail_gap_pct = risk.get("min_mis_trail_gap_pct", 0.005)
         self._min_modify_delta_pct = float(risk.get("min_modify_delta_pct", 0.005))
         self._allow_same_session_reentry = bool(risk.get("allow_same_session_reentry", False))
+        self._allow_same_session_average_down = bool(risk.get("allow_same_session_average_down", False))
+        self._skip_event_gate = bool(risk.get("skip_event_gate", False))
+        self._allow_widening_sl = bool(risk.get("allow_widening_sl", False))
         self._event_trade_max_pct = risk.get("event_trade_max_pct", 0.05)
         self._event_trade_min_confidence = risk.get("event_trade_min_confidence", 0.70)
         self._duplicate_window = config.get("resilience", {}).get(
@@ -208,11 +211,11 @@ class GuardrailEngine:
             )
             return ValidationResult(False, errors=errors, order=order)
 
-        # SL tightening + trail-gap floor (1.0% CNC, 0.5% MIS) + micro-adjust check
+        # SL tightening + trail-gap floor (1.0% CNC, 0.5% MIS; widening permitted only if allow_widening_sl=True)
         effective_trail_gap = self._min_mis_trail_gap_pct if mis_positions else self._min_trail_gap_pct
         if new_sl is not None and entry > 0:
             if side == "BUY":
-                if current_sl and new_sl < current_sl:
+                if not self._allow_widening_sl and current_sl and new_sl < current_sl:
                     errors.append(
                         f"BLOCKED: MODIFY SL for long {symbol} may only raise "
                         f"(current {current_sl}, requested {new_sl})"
@@ -229,7 +232,7 @@ class GuardrailEngine:
                         f"MODIFY sets SL above entry ({new_sl} > {entry}) — locking in profit"
                     )
             else:  # SELL / short
-                if current_sl and new_sl > current_sl:
+                if not self._allow_widening_sl and current_sl and new_sl > current_sl:
                     errors.append(
                         f"BLOCKED: MODIFY SL for short {symbol} may only lower "
                         f"(current {current_sl}, requested {new_sl})"
@@ -551,8 +554,8 @@ class GuardrailEngine:
                         f"Min intraday cash floor ({self._min_mis_cash_buffer_pct*100:.0f}%): INR {min_mis_cash:,.0f}"
                     )
 
-        # ─── DAILY LOSS LIMIT (entries only — always allow risk-reducing exits) ───
-        if not is_closing_order and portfolio_value > 0:
+        # ─── DAILY LOSS LIMIT (entries only — disabled when daily_loss_limit_pct >= 1.0) ───
+        if not is_closing_order and portfolio_value > 0 and self._daily_loss_limit_pct < 1.0:
             daily_pnl = self.portfolio.get_daily_pnl()
             total_daily_loss = daily_pnl.get("realized", 0) + daily_pnl.get("unrealized", 0)
             daily_limit = portfolio_value * self._daily_loss_limit_pct
@@ -563,8 +566,8 @@ class GuardrailEngine:
                     f"Limit: INR {daily_limit:,.0f}"
                 )
 
-        # ─── SECTOR CONCENTRATION (new entries only; never block short-cover BUY!) ───
-        if not is_closing_order and tx_type == "BUY" and position_value > 0 and portfolio_value > 0:
+        # ─── SECTOR CONCENTRATION (new entries only; uncapped when max_sector_pct >= 5.0) ───
+        if not is_closing_order and tx_type == "BUY" and position_value > 0 and portfolio_value > 0 and self._max_sector_pct < 5.0:
             new_sector = self._sector_map.get(symbol, "")
             if new_sector:
                 current_sector_value = self._current_sector_exposure(new_sector)
@@ -642,7 +645,7 @@ class GuardrailEngine:
                     errors.append(
                         f"BLOCKED: Target ({target:.2f}) must be below entry ({entry_ref:.2f}) for short SELL"
                     )
-                elif sl_pct > 0:
+                elif sl_pct > 0 and self._min_risk_reward > 0:
                     reward = abs(target - entry_ref)
                     risk_amt = abs(entry_ref - sl)
                     rr = reward / risk_amt if risk_amt > 0 else 0
@@ -652,7 +655,7 @@ class GuardrailEngine:
                         )
 
             # Per-position risk budget: position_pct * sl_pct <= max_risk_per_trade_pct (e.g. 1.0%)
-            if portfolio_value > 0 and position_value > 0 and sl_pct > 0:
+            if portfolio_value > 0 and position_value > 0 and sl_pct > 0 and self._max_risk_per_trade_pct < 5.0:
                 pos_pct = position_value / portfolio_value
                 risk_budget_pct = pos_pct * sl_pct
                 if risk_budget_pct > self._max_risk_per_trade_pct + 1e-9:
@@ -668,13 +671,13 @@ class GuardrailEngine:
 
             # ─── CONFIDENCE CHECK ───
             confidence = float(order.get("confidence") or 0)
-            if confidence < self._min_confidence:
+            if self._min_confidence > 0 and confidence < self._min_confidence:
                 errors.append(
                     f"BLOCKED: Confidence ({confidence}) below {self._min_confidence} threshold"
                 )
 
             # ─── SAME-SESSION AVERAGE-DOWN BAN ───
-            if tx_type == "BUY" and hasattr(self.portfolio, "get_same_session_buy"):
+            if not self._allow_same_session_average_down and tx_type == "BUY" and hasattr(self.portfolio, "get_same_session_buy"):
                 same_day = self.portfolio.get_same_session_buy(symbol)
                 if isinstance(same_day, dict):
                     first_entry = float(same_day.get("fill_price") or same_day.get("price") or 0)
@@ -709,8 +712,8 @@ class GuardrailEngine:
 
             # ─── UPCOMING BINARY EVENT GATE ───
             # Hard-block/cap genuine binary catalysts (EARNINGS / CONCALL / REGULATORY);
-            # warn-only on routine corporate actions (EX_DATE / BOARD_MEET).
-            events = self._get_upcoming_events(symbol)
+            # warn-only on routine corporate actions (EX_DATE / BOARD_MEET). Skipped when skip_event_gate=True.
+            events = [] if self._skip_event_gate else self._get_upcoming_events(symbol)
             if events:
                 hard_types = {"EARNINGS", "CONCALL", "REGULATORY"}
                 hard_events = [

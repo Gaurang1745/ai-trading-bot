@@ -81,7 +81,10 @@ type ExperimentId =
   | "claude_swing"
   | "claude_intraday"
   | "codex_swing"
-  | "codex_intraday";
+  | "codex_intraday"
+  | "gemini_yolo"
+  | "claude_yolo"
+  | "codex_yolo";
 
 const VALID_EXP_IDS: readonly ExperimentId[] = [
   "swing",
@@ -90,6 +93,9 @@ const VALID_EXP_IDS: readonly ExperimentId[] = [
   "intraday",
   "claude_intraday",
   "codex_intraday",
+  "gemini_yolo",
+  "claude_yolo",
+  "codex_yolo",
 ];
 
 type ExperimentSummary = {
@@ -98,7 +104,7 @@ type ExperimentSummary = {
   shortName: string;
   subtitle: string;
   provider?: "Gemini" | "Claude" | "Codex";
-  strategy?: "Swing + MIS" | "Pure Intraday 5×";
+  strategy?: "Swing + MIS" | "Pure Intraday 5×" | "YOLO Intraday 5×";
   modelBadge?: string;
   available: boolean;
   portfolio_value: number;

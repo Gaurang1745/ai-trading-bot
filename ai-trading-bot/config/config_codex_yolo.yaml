@@ -1,0 +1,194 @@
+# AI Trading Bot — Experiment 4C: Codex YOLO Intraday 5x (GPT-6.3 Astra, Max Effort, Unconstrained)
+# Strictly single-provider Codex (OpenAI ChatGPT/Codex subscription), full 5x MIS firepower (up to 500% single/gross),
+# zero artificial allocation/sector/R:R/confidence/event/daily-loss guardrails, real Zerodha charges.
+
+experiment:
+  id: "codex_yolo"
+  name: "Exp 4C: Codex YOLO 5x"
+  email_tag: "[Codex-YOLO]"
+  start_date: "2026-12-23"
+  duration_days: 180
+  starting_capital: 1000000  # ₹10 lakh (5x MIS leverage -> up to ₹50L buying power)
+
+paths:
+  playbook: "config/playbook_codex_yolo.yaml"
+  risk_config: "src/agents/risk_config_codex_yolo.yaml"
+  agent_workspace: "~/.trading-workspaces/codex_yolo"
+  agent_prompts_src: "runtime/yolo/.agents/agents"
+  outputs_dir: "src/agents/outputs_codex_yolo"
+
+agent_runner:
+  provider: "codex"
+  pm_persistent_session: true
+  pm_max_turns_per_session: 14
+  pm_turn_timeout_seconds: 660
+
+codex:
+  binary: "codex"
+  default_model: "gpt-6.3-astra"
+  reasoning_effort: "max"
+  web_search: "live"
+  models:
+    portfolio-manager: "gpt-6.3-astra"
+    premarket-analyst: "gpt-6.3-astra"
+    stock-researcher: "gpt-6.3-astra"
+    risk-critic: "gpt-6.3-astra"
+    strategy-reviewer: "gpt-6.3-astra"
+
+claude_fallback:
+  enabled: false
+
+data:
+  shared_cache_path: "data/shared_market_cache.db"
+  local_reader_only: true
+  sync_service_url: "http://127.0.0.1:8770"
+  refresh_daily_cache_at_eod: false
+  owns_dhan_token_refresh: false
+
+trading:
+  mode: "PAPER"
+  exchanges: ["NSE", "BSE"]
+  products: ["MIS"]
+  max_position_pct: 5.00
+  max_mis_position_pct: 5.00
+  max_mis_gross_pct: 5.00
+  mis_leverage: 5.0
+  max_sector_pct: 5.00
+  max_deployed_pct: 1.00
+  min_cash_buffer_pct: 0.005
+  min_mis_cash_buffer_pct: 0.005
+  max_cnc_hold_days: 1
+  unwind_phase_days: 1
+  min_stock_price: 10
+  min_daily_volume_cr: 1.0
+  no_new_mis_after: "14:35"
+  mis_squareoff_start: "15:00"
+  mis_squareoff_hard_deadline: "15:10"
+  mis_emergency_market_close: "15:12"
+
+trailing_sl:
+  enabled: false
+  breakeven_at_pct: 0.05
+  trail_start_pct: 0.10
+  trail_gap_pct: 0.03
+
+risk:
+  daily_loss_limit_pct: 1.00
+  default_sl_pct: 0.05
+  min_sl_pct: 0.001
+  max_sl_pct: 0.25
+  min_confidence: 0.0
+  min_risk_reward: 0.0
+  max_risk_per_trade_pct: 5.00
+  max_ltp_deviation_pct: 0.10
+  min_trail_gap_pct: 0.001
+  min_mis_trail_gap_pct: 0.001
+  min_modify_delta_pct: 0.001
+  allow_same_session_reentry: true
+  allow_same_session_average_down: true
+  skip_event_gate: true
+  allow_widening_sl: true
+  event_trade_max_pct: 5.00
+  event_trade_min_confidence: 0.0
+
+resilience:
+  agy_safe_mode_timeout_min: 20
+  sl_health_check_interval_min: 5
+  duplicate_order_window_min: 1
+  daily_backup_enabled: true
+  backup_destination: "backups/"
+
+mcp:
+  host: "127.0.0.1"
+  port: 8774
+
+pipeline:
+  premarket_time_ist: "08:06"
+  eod_time_ist: "15:41"
+  strategy_daily_time_ist: "16:22"
+  strategy_weekly_time_ist: "10:30"
+  backup_time_ist: "16:39"
+  decision_schedule_ist:
+    - "09:26"
+    - "09:51"
+    - "10:16"
+    - "10:46"
+    - "11:16"
+    - "11:46"
+    - "12:16"
+    - "13:16"
+    - "14:06"
+    - "14:46"
+  top_movers_count: 25
+  top_per_sector_count: 3
+  gap_threshold_pct: 1.5
+  high_low_proximity_pct: 2.0
+
+events:
+  enabled: true
+  check_interval_minutes: 5
+  debounce_minutes: 10
+  max_event_wakeups_per_day: 4
+  held_move_trigger_pct: 2.0
+  nifty_move_trigger_pct: 0.8
+  risk_drawdown_trigger_pct: 99.0
+  risk_sector_trigger_pct: 999.0
+  risk_vix_spike_pct: 999.0
+  risk_critic_cooldown_minutes: 1440
+
+ai:
+  daily_candles_count: 10
+
+llm_pricing:
+  gpt-6.3-astra:
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+    cache_read_per_1m: 0.0
+    cache_create_per_1m: 0.0
+
+dhan:
+  client_id: "${DHAN_CLIENT_ID}"
+  pin: "${DHAN_PIN}"
+  totp_secret: "${DHAN_TOTP_SECRET}"
+  access_token: "${DHAN_ACCESS_TOKEN}"
+
+telegram:
+  bot_token: "${TELEGRAM_BOT_TOKEN}"
+  chat_id: "${TELEGRAM_CHAT_ID}"
+
+email:
+  smtp_host: "${SMTP_HOST}"
+  smtp_port: "${SMTP_PORT}"
+  smtp_user: "${SMTP_USER}"
+  smtp_password: "${SMTP_PASSWORD}"
+  from_email: "${ALERT_EMAIL_FROM}"
+  to_email: "${ALERT_EMAIL_TO}"
+  use_tls: true
+
+database:
+  path: "data/codex_yolo_bot.db"
+
+backup:
+  enabled: true
+  local_dir: "backups/"
+  keep_local_days: 7
+
+logging:
+  level: "INFO"
+  log_dir: "logs_codex_yolo/"
+  save_prompts: true
+  save_responses: true
+
+etfs:
+  approved:
+    - NIFTYBEES
+    - BANKBEES
+    - GOLDBEES
+    - ITBEES
+    - PSUBNKBEES
+    - JUNIORBEES
+    - LIQUIDBEES
+    - CPSEETF
+    - SILVERBEES
+    - PHARMABEES
+    - MOM50

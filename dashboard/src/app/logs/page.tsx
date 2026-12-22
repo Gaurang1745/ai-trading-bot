@@ -63,7 +63,10 @@ type ExperimentId =
   | "codex_swing"
   | "intraday"
   | "claude_intraday"
-  | "codex_intraday";
+  | "codex_intraday"
+  | "gemini_yolo"
+  | "claude_yolo"
+  | "codex_yolo";
 
 const EXP_TABS: { id: ExperimentId; label: string }[] = [
   { id: "swing", label: "2A: Gemini Swing" },
@@ -72,6 +75,9 @@ const EXP_TABS: { id: ExperimentId; label: string }[] = [
   { id: "intraday", label: "2B: Gemini Intraday" },
   { id: "claude_intraday", label: "3B: Claude Intraday" },
   { id: "codex_intraday", label: "4B: Codex Intraday" },
+  { id: "gemini_yolo", label: "2C: Gemini YOLO" },
+  { id: "claude_yolo", label: "3C: Claude YOLO" },
+  { id: "codex_yolo", label: "4C: Codex YOLO" },
 ];
 
 export default function LogsBrowser() {

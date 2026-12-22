@@ -8,7 +8,10 @@ export type ExperimentId =
   | "claude_swing"
   | "claude_intraday"
   | "codex_swing"
-  | "codex_intraday";
+  | "codex_intraday"
+  | "gemini_yolo"
+  | "claude_yolo"
+  | "codex_yolo";
 
 export const EXPERIMENT_IDS: ExperimentId[] = [
   "swing",
@@ -17,6 +20,9 @@ export const EXPERIMENT_IDS: ExperimentId[] = [
   "intraday",
   "claude_intraday",
   "codex_intraday",
+  "gemini_yolo",
+  "claude_yolo",
+  "codex_yolo",
 ];
 
 export interface ExperimentConfig {
@@ -25,7 +31,7 @@ export interface ExperimentConfig {
   shortName: string;
   subtitle: string;
   provider: "Gemini" | "Claude" | "Codex";
-  strategy: "Swing + MIS" | "Pure Intraday 5×";
+  strategy: "Swing + MIS" | "Pure Intraday 5×" | "YOLO Intraday 5×";
   modelBadge: string;
   dbPath: string;
   logRoot: string;
@@ -91,7 +97,7 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentConfig> = {
     id: "intraday",
     name: "Exp 2B: Gemini Intraday 5×",
     shortName: "Gemini Intraday",
-    subtitle: "MIS Only (5× Margin) · Gemini 4 Neon (High)",
+    subtitle: "MIS Only (5× Guarded) · Gemini 4 Neon (High)",
     provider: "Gemini",
     strategy: "Pure Intraday 5×",
     modelBadge: "Gemini 4 Neon · High",
@@ -107,7 +113,7 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentConfig> = {
     id: "claude_intraday",
     name: "Exp 3B: Claude Intraday 5×",
     shortName: "Claude Intraday",
-    subtitle: "MIS Only (5× Margin) · Claude Opus 5.6 (Max)",
+    subtitle: "MIS Only (5× Guarded) · Claude Opus 5.6 (Max)",
     provider: "Claude",
     strategy: "Pure Intraday 5×",
     modelBadge: "Claude Opus 5.6 · Max",
@@ -121,7 +127,7 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentConfig> = {
     id: "codex_intraday",
     name: "Exp 4B: Codex Intraday 5×",
     shortName: "Codex Intraday",
-    subtitle: "MIS Only (5× Margin) · GPT-6.3 Astra (Max)",
+    subtitle: "MIS Only (5× Guarded) · GPT-6.3 Astra (Max)",
     provider: "Codex",
     strategy: "Pure Intraday 5×",
     modelBadge: "GPT-6.3 Astra · Max",
@@ -130,6 +136,48 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentConfig> = {
     playbookPath: path.join(BOT_ROOT, "config", "playbook_codex_intraday.yaml"),
     riskConfigPath: path.join(BOT_ROOT, "src", "agents", "risk_config_codex_intraday.yaml"),
     outputsRoot: path.join(BOT_ROOT, "src", "agents", "outputs_codex_intraday"),
+  },
+  gemini_yolo: {
+    id: "gemini_yolo",
+    name: "Exp 2C: Gemini YOLO 5×",
+    shortName: "Gemini YOLO",
+    subtitle: "Unconstrained 500% MIS · Gemini 4 Neon (XHigh)",
+    provider: "Gemini",
+    strategy: "YOLO Intraday 5×",
+    modelBadge: "Gemini 4 Neon · XHigh",
+    dbPath: path.join(BOT_ROOT, "data", "gemini_yolo_bot.db"),
+    logRoot: path.join(BOT_ROOT, "logs_gemini_yolo"),
+    playbookPath: path.join(BOT_ROOT, "config", "playbook_gemini_yolo.yaml"),
+    riskConfigPath: path.join(BOT_ROOT, "src", "agents", "risk_config_gemini_yolo.yaml"),
+    outputsRoot: path.join(BOT_ROOT, "src", "agents", "outputs_gemini_yolo"),
+  },
+  claude_yolo: {
+    id: "claude_yolo",
+    name: "Exp 3C: Claude YOLO 5×",
+    shortName: "Claude YOLO",
+    subtitle: "Unconstrained 500% MIS · Claude Opus 5.6 (Max)",
+    provider: "Claude",
+    strategy: "YOLO Intraday 5×",
+    modelBadge: "Claude Opus 5.6 · Max",
+    dbPath: path.join(BOT_ROOT, "data", "claude_yolo_bot.db"),
+    logRoot: path.join(BOT_ROOT, "logs_claude_yolo"),
+    playbookPath: path.join(BOT_ROOT, "config", "playbook_claude_yolo.yaml"),
+    riskConfigPath: path.join(BOT_ROOT, "src", "agents", "risk_config_claude_yolo.yaml"),
+    outputsRoot: path.join(BOT_ROOT, "src", "agents", "outputs_claude_yolo"),
+  },
+  codex_yolo: {
+    id: "codex_yolo",
+    name: "Exp 4C: Codex YOLO 5×",
+    shortName: "Codex YOLO",
+    subtitle: "Unconstrained 500% MIS · GPT-6.3 Astra (Max)",
+    provider: "Codex",
+    strategy: "YOLO Intraday 5×",
+    modelBadge: "GPT-6.3 Astra · Max",
+    dbPath: path.join(BOT_ROOT, "data", "codex_yolo_bot.db"),
+    logRoot: path.join(BOT_ROOT, "logs_codex_yolo"),
+    playbookPath: path.join(BOT_ROOT, "config", "playbook_codex_yolo.yaml"),
+    riskConfigPath: path.join(BOT_ROOT, "src", "agents", "risk_config_codex_yolo.yaml"),
+    outputsRoot: path.join(BOT_ROOT, "src", "agents", "outputs_codex_yolo"),
   },
 };
 

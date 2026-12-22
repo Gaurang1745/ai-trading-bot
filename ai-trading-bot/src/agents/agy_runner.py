@@ -1343,6 +1343,8 @@ class AgyAgentRunner:
             self._consecutive_transient_failures = 0
             self.circuit_breaker.record_success()
         else:
+            if run.status == "EXHAUSTED" and not self.claude_fallback_enabled:
+                self._notify_provider_exhausted_once("agy", run.error_message or "Gemini quota exhausted")
             self.circuit_breaker.record_failure(run.error_message or run.status)
 
         self._record_run(run, prompt, call_type=call_type or agent_name.upper())
@@ -1992,6 +1994,8 @@ class AgyPersistentSession:
                     return self._ask_claude(prompt, trigger_reason=trigger_reason, call_type=call_type)
 
             if run.status != "SUCCESS":
+                if run.status == "EXHAUSTED" and not self.runner.claude_fallback_enabled:
+                    self.runner._notify_provider_exhausted_once("agy", run.error_message or "Gemini quota exhausted")
                 self.runner.circuit_breaker.record_failure(run.error_message or run.status)
 
             self.runner._record_run(run, prompt, call_type=call_type)
