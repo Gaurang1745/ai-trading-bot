@@ -23,12 +23,19 @@ class PortfolioManagerAgent:
     def __init__(self, runner: AgyAgentRunner, config: dict):
         self.runner = runner
         self.config = config
-        agy_cfg = config.get("agy", {})
-        models_cfg = agy_cfg.get("models", {})
+        agy_cfg = config.get("agy", {}) or {}
+        runner_cfg = config.get("agent_runner", {}) or {}
+        models_cfg = agy_cfg.get("models", {}) or {}
         self.model = models_cfg.get("portfolio_manager", agy_cfg.get("default_model", "gemini-4-neon-high"))
-        self.max_turns_per_session = int(agy_cfg.get("pm_max_turns_per_session", 12))
-        self.turn_timeout_seconds = int(agy_cfg.get("pm_turn_timeout_seconds", 420))
-        self.use_persistent_session = bool(agy_cfg.get("pm_persistent_session", True))
+        self.max_turns_per_session = int(
+            runner_cfg.get("pm_max_turns_per_session", agy_cfg.get("pm_max_turns_per_session", 12))
+        )
+        self.turn_timeout_seconds = int(
+            runner_cfg.get("pm_turn_timeout_seconds", agy_cfg.get("pm_turn_timeout_seconds", 420))
+        )
+        self.use_persistent_session = bool(
+            runner_cfg.get("pm_persistent_session", agy_cfg.get("pm_persistent_session", True))
+        )
 
         self._session: Optional[AgyPersistentSession] = None
 

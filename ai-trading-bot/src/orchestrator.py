@@ -215,12 +215,16 @@ class Orchestrator:
             quota_guard=self.quota_guard,
         )
 
-        # Agents (all backed by Gemini 4 Neon via agy)
+        self._primary_provider = str(
+            (self.config.get("agent_runner") or {}).get("provider", "agy") or "agy"
+        ).strip().lower()
+
+        # Agents (routed by primary provider: agy / claude / codex)
         self.portfolio_manager = PortfolioManagerAgent(self.agy_runner, self.config)
-        self.premarket_agent = PreMarketResearchAgent(self.agy_runner, self.config)
+        self.premarket_agent = PreMarketResearchAgent(self.agy_runner, self.config, outputs_dir=self._outputs_dir)
         self.watchlist_research = WatchlistResearchAgent(self.agy_runner, self.config, db=self.db)
-        self.risk_monitor = RiskMonitorAgent(self.agy_runner, self.config)
-        self.strategy_agent = PostMarketStrategyAgent(self.agy_runner, self.config)
+        self.risk_monitor = RiskMonitorAgent(self.agy_runner, self.config, outputs_dir=self._outputs_dir)
+        self.strategy_agent = PostMarketStrategyAgent(self.agy_runner, self.config, outputs_dir=self._outputs_dir)
 
         # In-process MCP Server (started during boot)
         self.toolbox: Optional[TradingToolbox] = None
@@ -274,19 +278,36 @@ class Orchestrator:
         logger.info("Step 7: Starting in-process trading-mcp Streamable HTTP server...")
         self._start_mcp_server()
 
-        logger.info("Step 8: Checking Antigravity CLI auth & Gemini quota...")
-        quota = self.quota_guard.check_quota(save_snapshot=True)
-        logger.info(
-            f"Antigravity quota check: level={quota.alert_level}, "
-            f"5h={quota.five_hour_pct}%, weekly={quota.weekly_pct}%"
-        )
+        if self._primary_provider == "agy":
+            logger.info("Step 8: Checking Antigravity CLI auth & Gemini quota...")
+            quota = self.quota_guard.check_quota(save_snapshot=True)
+            logger.info(
+                f"Antigravity quota check: level={quota.alert_level}, "
+                f"5h={quota.five_hour_pct}%, weekly={quota.weekly_pct}%"
+            )
+            fb_note = " + Claude Code fallback" if self.agy_runner.claude_fallback_enabled else ""
+            provider_summary = f"Antigravity CLI + Gemini 4 Neon{fb_note}"
+            quota_line = f"Quota: 5h={quota.five_hour_pct}% / wk={quota.weekly_pct}%."
+        elif self._primary_provider == "claude":
+            provider_summary = (
+                f"Claude Code CLI ({self.agy_runner.claude_default_model}, "
+                f"effort={self.agy_runner.claude_effort}, strict single-provider)"
+            )
+            quota_line = "Subscription: Anthropic Max OAuth."
+            logger.info(f"Step 8: Primary provider = {provider_summary} (skipping agy quota check)")
+        else:
+            provider_summary = (
+                f"Codex CLI ({self.agy_runner.codex_default_model}, "
+                f"effort={self.agy_runner.codex_reasoning_effort}, strict single-provider)"
+            )
+            quota_line = "Subscription: OpenAI Codex OAuth."
+            logger.info(f"Step 8: Primary provider = {provider_summary} (skipping agy quota check)")
 
         self._is_running = True
         logger.info("BOOT SEQUENCE COMPLETE")
-        fb_note = " + Claude Code fallback" if self.agy_runner.claude_fallback_enabled else ""
         self.notifier.send_message(
-            f"Bot v2 started (Antigravity CLI + Gemini 4 Neon{fb_note}).\n"
-            f"Universe: {len(universe)} stocks | Quota: 5h={quota.five_hour_pct}% / wk={quota.weekly_pct}%.\n"
+            f"Bot v2 started ({provider_summary}).\n"
+            f"Universe: {len(universe)} stocks | {quota_line}\n"
             f"Session: {self.session_id}"
         )
 
@@ -537,16 +558,17 @@ class Orchestrator:
                 logger.warning("SAFE MODE active: skipping agent trading cycle")
                 return
 
-            quota = self.quota_guard.check_quota(save_snapshot=True)
-            if (not quota.auth_ok or quota.is_exhausted) and not self.agy_runner.claude_fallback_enabled:
-                logger.warning(
-                    f"Skipping agent cycle: quota/auth status = {quota.alert_level} ({quota.error_message})"
-                )
-                return
-            if not quota.auth_ok or quota.is_exhausted:
-                logger.warning(
-                    f"Antigravity status={quota.alert_level}; continuing via Claude Code fallback"
-                )
+            if self._primary_provider == "agy":
+                quota = self.quota_guard.check_quota(save_snapshot=True)
+                if (not quota.auth_ok or quota.is_exhausted) and not self.agy_runner.claude_fallback_enabled:
+                    logger.warning(
+                        f"Skipping agent cycle: quota/auth status = {quota.alert_level} ({quota.error_message})"
+                    )
+                    return
+                if not quota.auth_ok or quota.is_exhausted:
+                    logger.warning(
+                        f"Antigravity status={quota.alert_level}; continuing via Claude Code fallback"
+                    )
 
             self.llm_logger.set_day_number(self._get_day_number())
             logger.info(f"--- Agentic Trading Cycle ({trigger_reason}) ---")
@@ -801,8 +823,14 @@ class Orchestrator:
             self.performance.save_daily_summary(portfolio_value=portfolio.get("total_value", 0))
 
             summary = self.performance.get_daily_summary()
-            quota = self.quota_guard.check_quota(save_snapshot=True)
             exp_label = self.config.get("experiment", {}).get("name", "AI Trading Bot")
+            if self._primary_provider == "agy":
+                quota = self.quota_guard.check_quota(save_snapshot=True)
+                provider_line = f"Gemini Quota: 5h={quota.five_hour_pct}% | Weekly={quota.weekly_pct}%"
+            elif self._primary_provider == "claude":
+                provider_line = f"Provider: Claude Code ({self.agy_runner.claude_default_model}, effort={self.agy_runner.claude_effort})"
+            else:
+                provider_line = f"Provider: Codex CLI ({self.agy_runner.codex_default_model}, effort={self.agy_runner.codex_reasoning_effort})"
             msg = (
                 f"{exp_label} — EOD Summary (Day {self._get_day_number()})\n"
                 f"Trades: {summary.get('trades_count', 0)} "
@@ -811,7 +839,7 @@ class Orchestrator:
                 f"Cumulative Realized P&L: INR {summary.get('cumulative_pnl', 0):+,.2f}\n"
                 f"Portfolio Value: INR {portfolio.get('total_value', 0):,.2f} "
                 f"(Cash: INR {portfolio.get('cash', 0):,.2f})\n"
-                f"Gemini Quota: 5h={quota.five_hour_pct}% | Weekly={quota.weekly_pct}%"
+                f"{provider_line}"
             )
             self.notifier.send_daily_summary(msg)
             if self.email_notifier:
@@ -872,12 +900,13 @@ class Orchestrator:
                 id="dhan_token_refresh", replace_existing=True,
             )
 
-        # 07:15 Morning Antigravity auth & quota health check
-        self._scheduler.add_job(
-            lambda: self.quota_guard.check_quota(save_snapshot=True),
-            CronTrigger(day_of_week="mon-fri", hour=7, minute=15, timezone="Asia/Kolkata"),
-            id="morning_quota_check", replace_existing=True,
-        )
+        # 07:15 Morning Antigravity auth & quota health check (only for agy-primary bots)
+        if self._primary_provider == "agy":
+            self._scheduler.add_job(
+                lambda: self.quota_guard.check_quota(save_snapshot=True),
+                CronTrigger(day_of_week="mon-fri", hour=7, minute=15, timezone="Asia/Kolkata"),
+                id="morning_quota_check", replace_existing=True,
+            )
 
         pipe_cfg = self.config.get("pipeline", {}) or {}
 
@@ -963,10 +992,11 @@ class Orchestrator:
             id="strategy_review_daily", replace_existing=True,
         )
 
-        # 16:30 Daily backup
+        # Daily backup (default 16:30; staggerable across co-located experiments)
+        bk_h, bk_m = _hm("backup_time_ist", "16:30")
         self._scheduler.add_job(
             self.run_daily_backup,
-            CronTrigger(day_of_week="mon-fri", hour=16, minute=30, timezone="Asia/Kolkata"),
+            CronTrigger(day_of_week="mon-fri", hour=bk_h, minute=bk_m, timezone="Asia/Kolkata"),
             id="daily_backup", replace_existing=True,
         )
 
@@ -1012,9 +1042,10 @@ class Orchestrator:
 
     def _run_premarket_research(self):
         try:
-            quota = self.quota_guard.check_quota(save_snapshot=True)
-            if (not quota.auth_ok or quota.is_exhausted) and not self.agy_runner.claude_fallback_enabled:
-                return
+            if self._primary_provider == "agy":
+                quota = self.quota_guard.check_quota(save_snapshot=True)
+                if (not quota.auth_ok or quota.is_exhausted) and not self.agy_runner.claude_fallback_enabled:
+                    return
             result = self.premarket_agent.run()
             logger.info(f"Pre-market analyst: {result.status} ({result.duration_seconds:.1f}s)")
         except Exception as e:
@@ -1022,9 +1053,10 @@ class Orchestrator:
 
     def _run_strategy_review_daily(self):
         try:
-            quota = self.quota_guard.check_quota(save_snapshot=True)
-            if (not quota.auth_ok or quota.is_exhausted) and not self.agy_runner.claude_fallback_enabled:
-                return
+            if self._primary_provider == "agy":
+                quota = self.quota_guard.check_quota(save_snapshot=True)
+                if (not quota.auth_ok or quota.is_exhausted) and not self.agy_runner.claude_fallback_enabled:
+                    return
             result = self.strategy_agent.run_daily()
             logger.info(f"Strategy review (daily): {result.status} ({result.duration_seconds:.1f}s)")
         except Exception as e:
@@ -1032,9 +1064,10 @@ class Orchestrator:
 
     def _run_strategy_review_weekly(self):
         try:
-            quota = self.quota_guard.check_quota(save_snapshot=True)
-            if (not quota.auth_ok or quota.is_exhausted) and not self.agy_runner.claude_fallback_enabled:
-                return
+            if self._primary_provider == "agy":
+                quota = self.quota_guard.check_quota(save_snapshot=True)
+                if (not quota.auth_ok or quota.is_exhausted) and not self.agy_runner.claude_fallback_enabled:
+                    return
             result = self.strategy_agent.run_weekly()
             logger.info(f"Strategy review (weekly): {result.status} ({result.duration_seconds:.1f}s)")
         except Exception as e:

@@ -1632,6 +1632,32 @@ class TradingMCPServer:
         self._atomic_write_json(claude_cfg_path, {"mcpServers": {"trading-mcp": claude_entry}})
         logger.info(f"Wrote Claude Code MCP config to {claude_cfg_path}")
 
+        # 3. OpenAI Codex CLI (.codex/mcp_meta.json + .codex/config.toml)
+        codex_dir = os.path.join(workspace_dir, ".codex")
+        os.makedirs(codex_dir, exist_ok=True)
+        codex_meta_path = os.path.join(codex_dir, "mcp_meta.json")
+        self._atomic_write_json(
+            codex_meta_path,
+            {"url": self.url, "auth_token": self.auth_token},
+        )
+        codex_toml_path = os.path.join(codex_dir, "config.toml")
+        toml_body = (
+            "# Auto-generated per-boot Codex MCP config for isolated trading experiment\n"
+            "[mcp_servers.trading-mcp]\n"
+            f'url = "{self.url}"\n'
+            'bearer_token_env_var = "TRADING_MCP_TOKEN"\n'
+            "tool_timeout_sec = 120\n"
+        )
+        tmp_toml = f"{codex_toml_path}.tmp"
+        with open(tmp_toml, "w", encoding="utf-8") as f:
+            f.write(toml_body)
+        try:
+            os.chmod(tmp_toml, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp_toml, codex_toml_path)
+        logger.info(f"Wrote Codex CLI MCP config to {codex_toml_path}")
+
         return cfg_path
 
     @staticmethod

@@ -57,20 +57,38 @@ type TrajectoryDetail = TrajectorySummary & {
 
 type Tab = "trajectories" | "ai" | "agents";
 
+type ExperimentId =
+  | "swing"
+  | "claude_swing"
+  | "codex_swing"
+  | "intraday"
+  | "claude_intraday"
+  | "codex_intraday";
+
+const EXP_TABS: { id: ExperimentId; label: string }[] = [
+  { id: "swing", label: "2A: Gemini Swing" },
+  { id: "claude_swing", label: "3A: Claude Swing" },
+  { id: "codex_swing", label: "4A: Codex Swing" },
+  { id: "intraday", label: "2B: Gemini Intraday" },
+  { id: "claude_intraday", label: "3B: Claude Intraday" },
+  { id: "codex_intraday", label: "4B: Codex Intraday" },
+];
+
 export default function LogsBrowser() {
-  const [exp, setExp] = useState<"swing" | "intraday">("swing");
+  const [exp, setExp] = useState<ExperimentId>("swing");
   const [tab, setTab] = useState<Tab>("trajectories");
   const [dates, setDates] = useState<string[]>([]);
   const [date, setDate] = useState<string>("");
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    if (params.get("exp") === "intraday") {
-      setExp("intraday");
+    const raw = params.get("exp");
+    if (raw && EXP_TABS.some((t) => t.id === raw)) {
+      setExp(raw as ExperimentId);
     }
   }, []);
 
-  const selectExp = (next: "swing" | "intraday") => {
+  const selectExp = (next: ExperimentId) => {
     setExp(next);
     setDate("");
     setSelectedTraj("");
@@ -212,13 +230,12 @@ export default function LogsBrowser() {
         <p style={{ color: "var(--muted)", fontSize: "0.9rem" }}>
           Inspect step-by-step MCP tool calls, web searches, AI calls, and agent output files
         </p>
-        <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.75rem" }}>
-          <TabBtn active={exp === "swing"} onClick={() => selectExp("swing")}>
-            Exp 2A: Swing + MIS
-          </TabBtn>
-          <TabBtn active={exp === "intraday"} onClick={() => selectExp("intraday")}>
-            Exp 2B: Pure Intraday 5×
-          </TabBtn>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginTop: "0.75rem" }}>
+          {EXP_TABS.map((item) => (
+            <TabBtn key={item.id} active={exp === item.id} onClick={() => selectExp(item.id)}>
+              {item.label}
+            </TabBtn>
+          ))}
         </div>
       </header>
 

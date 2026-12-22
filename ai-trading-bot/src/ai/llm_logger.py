@@ -38,7 +38,19 @@ DEFAULT_LLM_PRICING = {
         "cache_read_per_1m": 0.0,
         "cache_create_per_1m": 0.0,
     },
-    # Subscription-backed Claude Code Max 20x fallback models ($0 incremental API cost)
+    # Subscription-backed Claude Code Max 20x models ($0 incremental API cost)
+    "claude-opus-5-6": {
+        "input_per_1m": 0.0,
+        "output_per_1m": 0.0,
+        "cache_read_per_1m": 0.0,
+        "cache_create_per_1m": 0.0,
+    },
+    "claude-sonnet-5-6": {
+        "input_per_1m": 0.0,
+        "output_per_1m": 0.0,
+        "cache_read_per_1m": 0.0,
+        "cache_create_per_1m": 0.0,
+    },
     "claude-opus-5-5": {
         "input_per_1m": 0.0,
         "output_per_1m": 0.0,
@@ -46,6 +58,25 @@ DEFAULT_LLM_PRICING = {
         "cache_create_per_1m": 0.0,
     },
     "claude-sonnet-5-5": {
+        "input_per_1m": 0.0,
+        "output_per_1m": 0.0,
+        "cache_read_per_1m": 0.0,
+        "cache_create_per_1m": 0.0,
+    },
+    # Subscription-backed OpenAI Codex CLI models ($0 incremental API cost)
+    "gpt-6.3-astra": {
+        "input_per_1m": 0.0,
+        "output_per_1m": 0.0,
+        "cache_read_per_1m": 0.0,
+        "cache_create_per_1m": 0.0,
+    },
+    "gpt-6": {
+        "input_per_1m": 0.0,
+        "output_per_1m": 0.0,
+        "cache_read_per_1m": 0.0,
+        "cache_create_per_1m": 0.0,
+    },
+    "astra": {
         "input_per_1m": 0.0,
         "output_per_1m": 0.0,
         "cache_read_per_1m": 0.0,

@@ -2,13 +2,31 @@ import Database from "better-sqlite3";
 import fs from "fs";
 import path from "path";
 
-export type ExperimentId = "swing" | "intraday";
+export type ExperimentId =
+  | "swing"
+  | "intraday"
+  | "claude_swing"
+  | "claude_intraday"
+  | "codex_swing"
+  | "codex_intraday";
+
+export const EXPERIMENT_IDS: ExperimentId[] = [
+  "swing",
+  "claude_swing",
+  "codex_swing",
+  "intraday",
+  "claude_intraday",
+  "codex_intraday",
+];
 
 export interface ExperimentConfig {
   id: ExperimentId;
   name: string;
   shortName: string;
   subtitle: string;
+  provider: "Gemini" | "Claude" | "Codex";
+  strategy: "Swing + MIS" | "Pure Intraday 5×";
+  modelBadge: string;
   dbPath: string;
   logRoot: string;
   playbookPath: string;
@@ -23,9 +41,12 @@ const BOT_ROOT =
 export const EXPERIMENTS: Record<ExperimentId, ExperimentConfig> = {
   swing: {
     id: "swing",
-    name: "Exp 2A: Hybrid Swing + MIS",
-    shortName: "Swing + MIS",
-    subtitle: "CNC Swings (1–30d) + 5× MIS · 45m cadence",
+    name: "Exp 2A: Gemini Swing + MIS",
+    shortName: "Gemini Swing",
+    subtitle: "CNC Swings + 5× MIS · Gemini 4 Neon (High)",
+    provider: "Gemini",
+    strategy: "Swing + MIS",
+    modelBadge: "Gemini 4 Neon · High",
     dbPath:
       process.env.TRADING_DB_PATH ||
       path.join(BOT_ROOT, "data", "trading_bot.db"),
@@ -38,11 +59,42 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentConfig> = {
       process.env.TRADING_AGENT_OUTPUTS_PATH ||
       path.join(BOT_ROOT, "src", "agents", "outputs"),
   },
+  claude_swing: {
+    id: "claude_swing",
+    name: "Exp 3A: Claude Swing + MIS",
+    shortName: "Claude Swing",
+    subtitle: "CNC Swings + 5× MIS · Claude Opus 5.6 (Max)",
+    provider: "Claude",
+    strategy: "Swing + MIS",
+    modelBadge: "Claude Opus 5.6 · Max",
+    dbPath: path.join(BOT_ROOT, "data", "claude_swing_bot.db"),
+    logRoot: path.join(BOT_ROOT, "logs_claude_swing"),
+    playbookPath: path.join(BOT_ROOT, "config", "playbook_claude_swing.yaml"),
+    riskConfigPath: path.join(BOT_ROOT, "src", "agents", "risk_config_claude_swing.yaml"),
+    outputsRoot: path.join(BOT_ROOT, "src", "agents", "outputs_claude_swing"),
+  },
+  codex_swing: {
+    id: "codex_swing",
+    name: "Exp 4A: Codex Swing + MIS",
+    shortName: "Codex Swing",
+    subtitle: "CNC Swings + 5× MIS · GPT-6.3 Astra (Max)",
+    provider: "Codex",
+    strategy: "Swing + MIS",
+    modelBadge: "GPT-6.3 Astra · Max",
+    dbPath: path.join(BOT_ROOT, "data", "codex_swing_bot.db"),
+    logRoot: path.join(BOT_ROOT, "logs_codex_swing"),
+    playbookPath: path.join(BOT_ROOT, "config", "playbook_codex_swing.yaml"),
+    riskConfigPath: path.join(BOT_ROOT, "src", "agents", "risk_config_codex_swing.yaml"),
+    outputsRoot: path.join(BOT_ROOT, "src", "agents", "outputs_codex_swing"),
+  },
   intraday: {
     id: "intraday",
-    name: "Exp 2B: Pure Intraday 5×",
-    shortName: "Pure Intraday 5×",
-    subtitle: "MIS Only (5× Margin, Flat by 15:00) · 25–30m cadence",
+    name: "Exp 2B: Gemini Intraday 5×",
+    shortName: "Gemini Intraday",
+    subtitle: "MIS Only (5× Margin) · Gemini 4 Neon (High)",
+    provider: "Gemini",
+    strategy: "Pure Intraday 5×",
+    modelBadge: "Gemini 4 Neon · High",
     dbPath:
       process.env.TRADING_INTRADAY_DB_PATH ||
       path.join(BOT_ROOT, "data", "intraday_bot.db"),
@@ -51,10 +103,41 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentConfig> = {
     riskConfigPath: path.join(BOT_ROOT, "src", "agents", "risk_config_intraday.yaml"),
     outputsRoot: path.join(BOT_ROOT, "src", "agents", "outputs_intraday"),
   },
+  claude_intraday: {
+    id: "claude_intraday",
+    name: "Exp 3B: Claude Intraday 5×",
+    shortName: "Claude Intraday",
+    subtitle: "MIS Only (5× Margin) · Claude Opus 5.6 (Max)",
+    provider: "Claude",
+    strategy: "Pure Intraday 5×",
+    modelBadge: "Claude Opus 5.6 · Max",
+    dbPath: path.join(BOT_ROOT, "data", "claude_intraday_bot.db"),
+    logRoot: path.join(BOT_ROOT, "logs_claude_intraday"),
+    playbookPath: path.join(BOT_ROOT, "config", "playbook_claude_intraday.yaml"),
+    riskConfigPath: path.join(BOT_ROOT, "src", "agents", "risk_config_claude_intraday.yaml"),
+    outputsRoot: path.join(BOT_ROOT, "src", "agents", "outputs_claude_intraday"),
+  },
+  codex_intraday: {
+    id: "codex_intraday",
+    name: "Exp 4B: Codex Intraday 5×",
+    shortName: "Codex Intraday",
+    subtitle: "MIS Only (5× Margin) · GPT-6.3 Astra (Max)",
+    provider: "Codex",
+    strategy: "Pure Intraday 5×",
+    modelBadge: "GPT-6.3 Astra · Max",
+    dbPath: path.join(BOT_ROOT, "data", "codex_intraday_bot.db"),
+    logRoot: path.join(BOT_ROOT, "logs_codex_intraday"),
+    playbookPath: path.join(BOT_ROOT, "config", "playbook_codex_intraday.yaml"),
+    riskConfigPath: path.join(BOT_ROOT, "src", "agents", "risk_config_codex_intraday.yaml"),
+    outputsRoot: path.join(BOT_ROOT, "src", "agents", "outputs_codex_intraday"),
+  },
 };
 
 export function normalizeExperimentId(raw?: string | null): ExperimentId {
-  return raw === "intraday" ? "intraday" : "swing";
+  if (raw && raw in EXPERIMENTS) {
+    return raw as ExperimentId;
+  }
+  return "swing";
 }
 
 export function getExperimentFromRequest(request?: Request): ExperimentId {

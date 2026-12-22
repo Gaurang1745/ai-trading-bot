@@ -1,13 +1,12 @@
 import { NextResponse } from "next/server";
-import { EXPERIMENTS, dbExists, queryOne, queryAll, type ExperimentId } from "@/lib/db";
+import { EXPERIMENTS, EXPERIMENT_IDS, dbExists, queryOne, queryAll } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
   const today = new Date().toISOString().split("T")[0];
-  const ids: ExperimentId[] = ["swing", "intraday"];
 
-  const items = ids.map((id) => {
+  const items = EXPERIMENT_IDS.map((id) => {
     const cfg = EXPERIMENTS[id];
     const available = dbExists(id);
     if (!available) {
@@ -16,6 +15,9 @@ export async function GET() {
         name: cfg.name,
         shortName: cfg.shortName,
         subtitle: cfg.subtitle,
+        provider: cfg.provider,
+        strategy: cfg.strategy,
+        modelBadge: cfg.modelBadge,
         available: false,
         portfolio_value: 1000000,
         cash: 1000000,
@@ -63,6 +65,9 @@ export async function GET() {
       name: cfg.name,
       shortName: cfg.shortName,
       subtitle: cfg.subtitle,
+      provider: cfg.provider,
+      strategy: cfg.strategy,
+      modelBadge: cfg.modelBadge,
       available: true,
       portfolio_value: snap ? snap.total_value : cashFallback + costBasis,
       cash: snap ? snap.cash_available : cashFallback,

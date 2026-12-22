@@ -21,14 +21,14 @@ logger = logging.getLogger(__name__)
 class RiskMonitorAgent:
     """Threshold-triggered portfolio risk critic backed by Antigravity CLI."""
 
-    def __init__(self, runner: AgyAgentRunner, config: dict):
+    def __init__(self, runner: AgyAgentRunner, config: dict, outputs_dir: str | None = None):
         self.runner = runner
         self.config = config
-        agy_cfg = config.get("agy", {})
-        models_cfg = agy_cfg.get("models", {})
+        agy_cfg = config.get("agy", {}) or {}
+        models_cfg = agy_cfg.get("models", {}) or {}
         self.model = models_cfg.get("risk_critic", agy_cfg.get("default_model", "gemini-4-neon-high"))
         self._schemas_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schemas")
-        self._outputs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
+        self._outputs_dir = outputs_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
 
     def run(self, trigger_reason: str = "risk_threshold", risk_metrics: dict | None = None) -> AgyAgentRun:
         """Run a focused risk audit for the fired threshold."""

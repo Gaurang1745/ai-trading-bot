@@ -361,10 +361,12 @@ def parse_claude_stream_json_events(lines: list[str]) -> dict:
     in_tok = int(raw_usage.get("input_tokens") or 0) + int(raw_usage.get("cache_creation_input_tokens") or 0)
     out_tok = int(raw_usage.get("output_tokens") or 0)
     cache_read = int(raw_usage.get("cache_read_input_tokens") or 0)
+    out_details = raw_usage.get("output_tokens_details") or {}
+    think_tok = int(out_details.get("thinking_tokens") or 0) if isinstance(out_details, dict) else 0
     usage = {
         "input_tokens": in_tok,
         "output_tokens": out_tok,
-        "thinking_tokens": 0,
+        "thinking_tokens": think_tok,
         "cache_read_tokens": cache_read,
         "total_tokens": in_tok + out_tok,
     }
@@ -389,6 +391,171 @@ def parse_claude_stream_json_events(lines: list[str]) -> dict:
         "usage": usage,
         "model": resolved_model,
         "duration_seconds": round(float(result_ev.get("duration_ms") or 0.0) / 1000.0, 2),
+        "tool_calls_count": tool_calls_count,
+        "steps": steps,
+    }
+
+
+def _flatten_codex_mcp_result(res: Any) -> str:
+    """Flatten Codex `mcp_tool_call` item.result payload into a compact text preview."""
+    if res is None:
+        return ""
+    if isinstance(res, str):
+        return res
+    if isinstance(res, dict):
+        content = res.get("content")
+        if isinstance(content, list):
+            parts = []
+            for blk in content:
+                if isinstance(blk, dict):
+                    parts.append(str(blk.get("text") or blk.get("content") or blk))
+                else:
+                    parts.append(str(blk))
+            return "\n".join(parts)
+        if res.get("structured_content") is not None:
+            return json.dumps(res["structured_content"], default=str)
+        return json.dumps(res, default=str)
+    return str(res)
+
+
+def parse_codex_jsonl_events(lines: list[str]) -> dict:
+    """
+    Parse JSONL events from `codex exec --json` / `codex exec resume --json`.
+    Produces the exact same normalized dict schema as `parse_stream_json_events`
+    and `parse_claude_stream_json_events` so dashboard trajectories, DB telemetry,
+    and structured_output work identically across Gemini, Claude, and Codex.
+    """
+    thread_id = ""
+    steps: list[dict] = []
+    tool_calls_count = 0
+    step_idx = 0
+    text_chunks: list[str] = []
+    turn_completed = False
+    turn_failed_err: Optional[str] = None
+    last_error: Optional[str] = None
+    usage = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+    }
+
+    for raw in lines:
+        line = (raw or "").strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        ev_type = ev.get("type")
+        if ev_type == "thread.started":
+            thread_id = str(ev.get("thread_id") or thread_id)
+        elif ev_type == "item.completed":
+            item = ev.get("item") or {}
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            if itype == "mcp_tool_call":
+                step_idx += 1
+                tool_calls_count += 1
+                srv = str(item.get("server") or "trading-mcp")
+                tname = str(item.get("tool") or "")
+                entry: dict[str, Any] = {
+                    "step_index": step_idx,
+                    "step_type": "tool",
+                    "tool_name": f"mcp_{srv}_{tname}" if tname else srv,
+                    "parameters": item.get("arguments"),
+                    "output_preview": _flatten_codex_mcp_result(item.get("result"))[:1500],
+                }
+                if item.get("error") or item.get("status") == "failed":
+                    err_obj = item.get("error")
+                    entry["error"] = (
+                        err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj or "MCP tool failed")
+                    )[:500]
+                steps.append(entry)
+            elif itype == "web_search":
+                step_idx += 1
+                tool_calls_count += 1
+                steps.append({
+                    "step_index": step_idx,
+                    "step_type": "tool",
+                    "tool_name": "web_search",
+                    "parameters": {"query": item.get("query") or item.get("action") or ""},
+                    "output_preview": str(item.get("result") or item.get("status") or "")[:1000],
+                })
+            elif itype == "command_execution":
+                step_idx += 1
+                tool_calls_count += 1
+                steps.append({
+                    "step_index": step_idx,
+                    "step_type": "tool",
+                    "tool_name": "shell",
+                    "parameters": {"command": item.get("command")},
+                    "output_preview": str(item.get("aggregated_output") or "")[:1000],
+                })
+            elif itype in ("agent_message", "message"):
+                txt = str(item.get("text") or "")
+                if not txt and isinstance(item.get("content"), list):
+                    txt = "\n".join(
+                        str(b.get("text") or "") for b in item["content"] if isinstance(b, dict) and b.get("text")
+                    )
+                if txt:
+                    text_chunks.append(txt)
+                    step_idx += 1
+                    steps.append({
+                        "step_index": step_idx,
+                        "step_type": "agent_response",
+                        "text_preview": txt[:1000],
+                    })
+        elif ev_type == "turn.completed":
+            turn_completed = True
+            u = ev.get("usage") or {}
+            if isinstance(u, dict):
+                in_tok = int(u.get("input_tokens") or 0)
+                cached_tok = int(u.get("cached_input_tokens") or 0)
+                out_tok = int(u.get("output_tokens") or 0)
+                think_tok = int(u.get("reasoning_output_tokens") or u.get("thinking_tokens") or 0)
+                usage = {
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "thinking_tokens": think_tok,
+                    "cache_read_tokens": cached_tok,
+                    "total_tokens": in_tok + out_tok,
+                }
+        elif ev_type == "turn.failed":
+            err = ev.get("error") or {}
+            turn_failed_err = (
+                err.get("message") if isinstance(err, dict) else str(err or "Codex turn failed")
+            )
+        elif ev_type == "error":
+            last_error = str(ev.get("message") or ev.get("error") or "Codex stream error")
+
+    resp_text = text_chunks[-1] if text_chunks else ""
+    if turn_completed and not turn_failed_err:
+        return {
+            "conversation_id": thread_id,
+            "status": "SUCCESS",
+            "response": resp_text,
+            "structured_output": None,
+            "error": None,
+            "usage": usage,
+            "duration_seconds": 0.0,
+            "tool_calls_count": tool_calls_count,
+            "steps": steps,
+        }
+
+    err_msg = turn_failed_err or last_error or "No turn.completed event received from codex exec --json"
+    return {
+        "conversation_id": thread_id,
+        "status": "ERROR",
+        "response": resp_text,
+        "structured_output": None,
+        "error": err_msg,
+        "usage": usage,
+        "duration_seconds": 0.0,
         "tool_calls_count": tool_calls_count,
         "steps": steps,
     }
@@ -454,17 +621,37 @@ class AgyAgentRunner:
             os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         )
         self.agent_workspace = agent_workspace or self.project_root
-        agy_cfg = config.get("agy", {})
+        runner_cfg = config.get("agent_runner", {}) or {}
+        self.primary_provider = str(runner_cfg.get("provider", "agy") or "agy").strip().lower()
+        if self.primary_provider not in ("agy", "claude", "codex"):
+            self.primary_provider = "agy"
+
+        agy_cfg = config.get("agy", {}) or {}
         self.agy_bin = agy_cfg.get("binary", "agy")
         self.default_model = agy_cfg.get("default_model", "gemini-4-neon-high")
         self.quota_failover_pct = float(agy_cfg.get("quota_failover_pct", 0.0))
 
-        claude_cfg = config.get("claude_fallback", {})
-        self.claude_fallback_enabled = bool(claude_cfg.get("enabled", False))
+        # Primary Claude config (`claude:`) takes precedence over legacy `claude_fallback:`
+        claude_primary_cfg = config.get("claude", {}) or {}
+        claude_fb_cfg = config.get("claude_fallback", {}) or {}
+        claude_cfg = {**claude_fb_cfg, **claude_primary_cfg}
+        self.claude_fallback_enabled = (
+            bool(claude_fb_cfg.get("enabled", False)) if self.primary_provider == "agy" else False
+        )
         self.claude_bin = claude_cfg.get("binary", "claude")
         self.claude_default_model = claude_cfg.get("default_model", "sonnet")
         self.claude_effort = claude_cfg.get("effort", "high")
-        self.claude_models: dict[str, str] = dict(claude_cfg.get("models") or {})
+        self.claude_models: dict[str, str] = {
+            **dict(claude_fb_cfg.get("models") or {}),
+            **dict(claude_primary_cfg.get("models") or {}),
+        }
+
+        codex_cfg = config.get("codex", {}) or {}
+        self.codex_bin = codex_cfg.get("binary", "codex")
+        self.codex_default_model = codex_cfg.get("default_model", "gpt-6.3-astra")
+        self.codex_reasoning_effort = codex_cfg.get("reasoning_effort", "max")
+        self.codex_web_search = str(codex_cfg.get("web_search", "live") or "live")
+        self.codex_models: dict[str, str] = dict(codex_cfg.get("models") or {})
 
         self.log_dir = config.get("logging", {}).get("log_dir", "logs")
         if not os.path.isabs(self.log_dir):
@@ -477,6 +664,7 @@ class AgyAgentRunner:
         self._role_prompt_cache: dict[str, str] = {}
         self._failover_notified_dates: set[str] = set()
         self._transient_notified_dates: set[str] = set()
+        self._provider_exhausted_notified_dates: set[str] = set()
         self._consecutive_transient_failures: int = 0
 
     def should_prefer_claude_fallback(self) -> tuple[bool, str]:
@@ -752,6 +940,234 @@ class AgyAgentRunner:
 
         return run
 
+    def _notify_provider_exhausted_once(self, provider: str, reason: str) -> None:
+        """Send at most one rate-limit/quota alert per trading day for strict single-provider bots."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        key = f"{today}:{provider}"
+        if key in self._provider_exhausted_notified_dates:
+            return
+        self._provider_exhausted_notified_dates.add(key)
+        msg = (
+            f"Strict single-provider bot ({provider.upper()}) hit quota/rate limit — skipping affected turn "
+            f"(no cross-provider fallback configured to preserve pure benchmark integrity).\n"
+            f"Reason: {reason}"
+        )
+        logger.warning(msg)
+        if self.notifier:
+            try:
+                self.notifier.send_message(msg)
+            except Exception:
+                pass
+        if self.email_notifier:
+            try:
+                self.email_notifier.send_email(f"[AI Trading Bot] {provider.upper()} Quota / Rate Limit", msg)
+            except Exception:
+                pass
+
+    def _get_codex_model(self, agent_name: str) -> str:
+        return self.codex_models.get(agent_name, self.codex_default_model)
+
+    @staticmethod
+    def _codex_disabled_mcp_tools(agent_name: str) -> list[str]:
+        denied = []
+        for tool in ROLE_DENY_MCP_TOOLS.get(agent_name, []):
+            if tool.startswith("mcp_trading-mcp_"):
+                denied.append(tool[len("mcp_trading-mcp_"):])
+            else:
+                denied.append(tool)
+        return denied
+
+    def _load_codex_mcp_meta(self) -> tuple[str, str]:
+        """Read localhost MCP URL & per-boot Bearer token written by TradingMCPServer."""
+        meta_path = os.path.join(self.agent_workspace, ".codex", "mcp_meta.json")
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return str(data.get("url") or ""), str(data.get("auth_token") or "")
+            except Exception as e:
+                logger.warning(f"Failed reading Codex MCP metadata {meta_path}: {e}")
+        return "", ""
+
+    def _load_codex_system_prompt(self, agent_name: str) -> str:
+        """Read `.agents/agents/<role>/agent.md` body and adapt tool notes for Codex CLI."""
+        cache_key = f"codex:{agent_name}"
+        if cache_key in self._role_prompt_cache:
+            return self._role_prompt_cache[cache_key]
+        md_path = os.path.join(self.agent_workspace, ".agents", "agents", agent_name, "agent.md")
+        body = ""
+        if os.path.exists(md_path):
+            with open(md_path, "r", encoding="utf-8") as f:
+                raw = f.read()
+            if raw.startswith("---"):
+                parts = raw.split("---", 2)
+                body = parts[2].strip() if len(parts) >= 3 else raw.strip()
+            else:
+                body = raw.strip()
+        if not body:
+            body = f"You are the {agent_name} agent for an Indian equity trading desk."
+        body += (
+            "\n\nTool environment note: Use your native `web_search` tool for live web research "
+            "(whenever the instructions mention `search_web`), and use the `trading-mcp` MCP server "
+            "for all market, portfolio, research-cache, playbook, and order tools. "
+            "Do NOT run shell commands or inspect/edit local files."
+        )
+        self._role_prompt_cache[cache_key] = body
+        return body
+
+    def _run_codex_once(
+        self,
+        agent_name: str,
+        prompt: str,
+        json_schema: Optional[str] = None,
+        timeout_seconds: int = 360,
+        trigger_reason: str = "scheduled",
+        resume_session_id: Optional[str] = None,
+        persist_session: bool = False,
+    ) -> AgyAgentRun:
+        """Execute one headless OpenAI Codex CLI run (ChatGPT/Codex OAuth subscription, zero API calls)."""
+        chosen_model = self._get_codex_model(agent_name)
+        run = AgyAgentRun(
+            agent_name=agent_name,
+            model=chosen_model,
+            provider="codex",
+            started_at=datetime.now(),
+            trigger_reason=trigger_reason,
+        )
+
+        mcp_url, mcp_token = self._load_codex_mcp_meta()
+        disabled_tools = self._codex_disabled_mcp_tools(agent_name)
+
+        # Build isolated per-invocation config overrides (zero cross-experiment bleed)
+        cfg_args: list[str] = [
+            "-c", 'approval_policy="never"',
+            "-c", 'sandbox_mode="read-only"',
+            "-c", f'model_reasoning_effort={json.dumps(self.codex_reasoning_effort)}',
+            "-c", f'web_search={json.dumps(self.codex_web_search)}',
+        ]
+        if mcp_url:
+            cfg_args.extend([
+                "-c", f'mcp_servers.trading-mcp.url={json.dumps(mcp_url)}',
+                "-c", 'mcp_servers.trading-mcp.bearer_token_env_var="TRADING_MCP_TOKEN"',
+                "-c", "mcp_servers.trading-mcp.tool_timeout_sec=120",
+            ])
+            if disabled_tools:
+                cfg_args.extend([
+                    "-c", f"mcp_servers.trading-mcp.disabled_tools={json.dumps(disabled_tools)}",
+                ])
+
+        if resume_session_id:
+            cmd = [
+                self.codex_bin, "exec", "resume",
+                *cfg_args,
+                "-m", chosen_model,
+                "--ignore-user-config",
+                "--skip-git-repo-check",
+                "--trust",
+                "--json",
+                resume_session_id,
+                "-",
+            ]
+            full_prompt = prompt
+        else:
+            cmd = [
+                self.codex_bin, "exec",
+                *cfg_args,
+                "-m", chosen_model,
+                "--no-subagents",
+                "--ignore-user-config",
+                "--skip-git-repo-check",
+                "--trust",
+                "--json",
+            ]
+            if not persist_session:
+                cmd.append("--ephemeral")
+            cmd.append("-")
+
+            sys_prompt = self._load_codex_system_prompt(agent_name)
+            full_prompt = f"<role_instructions>\n{sys_prompt}\n</role_instructions>\n\n{prompt}"
+
+        schema_str = self._load_json_schema_str(json_schema)
+        if schema_str:
+            full_prompt += (
+                "\n\nRespond ONLY with a single valid JSON object matching this schema "
+                f"(no markdown prose outside JSON):\n{schema_str}"
+            )
+
+        # Strip OPENAI_API_KEY so Codex ALWAYS uses ChatGPT/Codex OAuth subscription (~/.codex/auth.json)
+        env = {k: v for k, v in os.environ.items() if k != "OPENAI_API_KEY"}
+        if mcp_token:
+            env["TRADING_MCP_TOKEN"] = mcp_token
+
+        logger.info(
+            f"CodexAgent '{agent_name}' starting (model={chosen_model}, effort={self.codex_reasoning_effort}, "
+            f"resume={bool(resume_session_id)}, timeout={timeout_seconds}s, trigger={trigger_reason})"
+        )
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=self.agent_workspace,
+                env=env,
+            )
+            timer = threading.Timer(timeout_seconds + 15, self._kill_proc, [proc, f"codex:{agent_name}"])
+            timer.start()
+            try:
+                stdout, stderr = proc.communicate(input=full_prompt)
+                run.stderr = stderr or ""
+                run.exit_code = proc.returncode
+            finally:
+                timer.cancel()
+
+            run.finished_at = datetime.now()
+            run.duration_seconds = round((run.finished_at - run.started_at).total_seconds(), 2)
+
+            parsed = parse_codex_jsonl_events((stdout or "").splitlines())
+            run.conversation_id = parsed["conversation_id"]
+            run.response = parsed["response"]
+            run.structured_output = parsed["structured_output"] or _extract_json_fallback(run.response)
+            run.steps = parsed["steps"]
+            run.tool_calls_count = parsed["tool_calls_count"]
+
+            usage = parsed["usage"]
+            run.input_tokens = int(usage.get("input_tokens") or 0)
+            run.output_tokens = int(usage.get("output_tokens") or 0)
+            run.thinking_tokens = int(usage.get("thinking_tokens") or 0)
+            run.cache_read_tokens = int(usage.get("cache_read_tokens") or 0)
+            run.total_tokens = int(usage.get("total_tokens") or (run.input_tokens + run.output_tokens))
+
+            if proc.returncode == 0 and parsed["status"] == "SUCCESS":
+                run.status = "SUCCESS"
+            elif proc.returncode in (-9, 137):
+                run.status = "TIMEOUT"
+                run.error_message = f"Codex CLI timed out after {timeout_seconds}s"
+            else:
+                err_txt = str(parsed.get("error") or run.stderr or f"Exit code {proc.returncode}")
+                low = err_txt.lower()
+                if any(k in low for k in ("rate limit", "usage limit", "limit reached", "quota", "too many requests", "429")):
+                    run.status = "EXHAUSTED"
+                else:
+                    run.status = "ERROR"
+                run.error_message = err_txt[:500]
+        except FileNotFoundError:
+            run.finished_at = datetime.now()
+            run.duration_seconds = round((run.finished_at - run.started_at).total_seconds(), 2)
+            run.status = "ERROR"
+            run.error_message = f"'{self.codex_bin}' CLI not found on PATH."
+        except Exception as e:
+            run.finished_at = datetime.now()
+            run.duration_seconds = round((run.finished_at - run.started_at).total_seconds(), 2)
+            run.status = "ERROR"
+            run.error_message = str(e)[:500]
+
+        return run
+
     def _get_role_settings_file(self, agent_name: str) -> str:
         """Write a session-only `--settings` JSON file enforcing per-role tool boundaries."""
         if agent_name in self._role_settings_cache and os.path.exists(self._role_settings_cache[agent_name]):
@@ -785,11 +1201,55 @@ class AgyAgentRunner:
         conversation_id: Optional[str] = None,
     ) -> AgyAgentRun:
         """
-        Execute a headless agent run:
-          - Primary: Antigravity CLI (`agy`) when Gemini quota is healthy
-          - Automatic fallback: Claude Code CLI (`claude` on Max subscription)
-            whenever `agy` quota <= `quota_failover_pct`, auth is down, or `agy` fails.
+        Execute a headless agent run routed by `self.primary_provider`:
+          - `claude`: Strict Claude Code CLI (Anthropic Max OAuth, zero fallback)
+          - `codex`: Strict OpenAI Codex CLI (ChatGPT/Codex OAuth, zero fallback)
+          - `agy`: Antigravity CLI (`agy`) primary + optional Claude Code fallback
         """
+        if self.primary_provider == "claude":
+            run = self._run_claude_once(
+                agent_name=agent_name,
+                prompt=prompt,
+                json_schema=json_schema,
+                timeout_seconds=timeout_seconds,
+                trigger_reason=trigger_reason,
+                persist_session=False,
+            )
+            if run.status == "SUCCESS":
+                self.circuit_breaker.record_success()
+            else:
+                if run.status == "EXHAUSTED":
+                    self._notify_provider_exhausted_once("claude", run.error_message or "rate limit")
+                self.circuit_breaker.record_failure(run.error_message or run.status)
+            self._record_run(run, prompt, call_type=call_type or agent_name.upper())
+            logger.info(
+                f"ClaudeAgent '{agent_name}' finished: {run.status} ({run.duration_seconds:.1f}s, "
+                f"model={run.model}, tools={run.tool_calls_count}, tok={run.input_tokens}+{run.output_tokens}, cache={run.cache_read_tokens})"
+            )
+            return run
+
+        if self.primary_provider == "codex":
+            run = self._run_codex_once(
+                agent_name=agent_name,
+                prompt=prompt,
+                json_schema=json_schema,
+                timeout_seconds=timeout_seconds,
+                trigger_reason=trigger_reason,
+                persist_session=False,
+            )
+            if run.status == "SUCCESS":
+                self.circuit_breaker.record_success()
+            else:
+                if run.status == "EXHAUSTED":
+                    self._notify_provider_exhausted_once("codex", run.error_message or "rate limit")
+                self.circuit_breaker.record_failure(run.error_message or run.status)
+            self._record_run(run, prompt, call_type=call_type or agent_name.upper())
+            logger.info(
+                f"CodexAgent '{agent_name}' finished: {run.status} ({run.duration_seconds:.1f}s, "
+                f"model={run.model}, tools={run.tool_calls_count}, tok={run.input_tokens}+{run.output_tokens}, cache={run.cache_read_tokens})"
+            )
+            return run
+
         prefer_claude, reason = self.should_prefer_claude_fallback()
         if prefer_claude:
             self._notify_failover_once(reason)
@@ -1203,10 +1663,14 @@ class AgyPersistentSession:
         self._turns_used: int = 0
         self._conversation_id: str = ""
         self._prev_usage = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0}
-        # Claude Code `--resume` fallback session continuity
+        # Claude Code `--resume` session continuity
         self._claude_session_id: str = ""
         self._claude_session_date: Optional[str] = None
         self._claude_turns_used: int = 0
+        # OpenAI Codex `exec resume` session continuity
+        self._codex_thread_id: str = ""
+        self._codex_session_date: Optional[str] = None
+        self._codex_turns_used: int = 0
         self._auth_fingerprint_at_start: Optional[str] = None
 
     def _ask_claude(self, prompt: str, trigger_reason: str, call_type: str) -> AgyAgentRun:
@@ -1226,8 +1690,8 @@ class AgyPersistentSession:
             resume_session_id=resume_id,
             persist_session=True,
         )
-        # If resuming a stale/expired session failed, retry fresh once
-        if run.status != "SUCCESS" and resume_id:
+        # If resuming a stale/expired session errored (NOT timeout/exhausted, and no orders placed), retry fresh once
+        if run.status == "ERROR" and resume_id and not self.runner._turn_mutated_orders(run.started_at):
             logger.warning(f"Claude --resume {resume_id} failed ({run.error_message}); retrying fresh session")
             self._claude_session_id = ""
             self._claude_turns_used = 0
@@ -1246,11 +1710,62 @@ class AgyPersistentSession:
             self._claude_turns_used += 1
             self.runner.circuit_breaker.record_success()
         else:
+            if run.status == "EXHAUSTED" and self.runner.primary_provider == "claude":
+                self.runner._notify_provider_exhausted_once("claude", run.error_message or "rate limit")
             self.runner.circuit_breaker.record_failure(run.error_message or run.status)
 
         self.runner._record_run(run, prompt, call_type=call_type)
         logger.info(
             f"Persistent Claude '{self.agent_name}' turn #{self._claude_turns_used}: {run.status} "
+            f"({run.duration_seconds:.1f}s, model={run.model}, tools={run.tool_calls_count}, "
+            f"tok={run.input_tokens}+{run.output_tokens}, cache={run.cache_read_tokens})"
+        )
+        return run
+
+    def _ask_codex(self, prompt: str, trigger_reason: str, call_type: str) -> AgyAgentRun:
+        """Execute a persistent PM turn on OpenAI Codex CLI using `codex exec resume <thread_id>`."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self._codex_session_date != today or self._codex_turns_used >= self.max_turns:
+            self._codex_thread_id = ""
+            self._codex_session_date = today
+            self._codex_turns_used = 0
+
+        resume_id = self._codex_thread_id or None
+        run = self.runner._run_codex_once(
+            agent_name=self.agent_name,
+            prompt=prompt,
+            timeout_seconds=self.turn_timeout_seconds,
+            trigger_reason=trigger_reason,
+            resume_session_id=resume_id,
+            persist_session=True,
+        )
+        # If resuming a stale/expired thread errored (NOT timeout/exhausted, and no orders placed), retry fresh once
+        if run.status == "ERROR" and resume_id and not self.runner._turn_mutated_orders(run.started_at):
+            logger.warning(f"Codex resume {resume_id} failed ({run.error_message}); retrying fresh thread")
+            self._codex_thread_id = ""
+            self._codex_turns_used = 0
+            run = self.runner._run_codex_once(
+                agent_name=self.agent_name,
+                prompt=prompt,
+                timeout_seconds=self.turn_timeout_seconds,
+                trigger_reason=trigger_reason,
+                resume_session_id=None,
+                persist_session=True,
+            )
+
+        if run.status == "SUCCESS":
+            self._codex_thread_id = run.conversation_id or self._codex_thread_id
+            self._codex_session_date = today
+            self._codex_turns_used += 1
+            self.runner.circuit_breaker.record_success()
+        else:
+            if run.status == "EXHAUSTED":
+                self.runner._notify_provider_exhausted_once("codex", run.error_message or "rate limit")
+            self.runner.circuit_breaker.record_failure(run.error_message or run.status)
+
+        self.runner._record_run(run, prompt, call_type=call_type)
+        logger.info(
+            f"Persistent Codex '{self.agent_name}' turn #{self._codex_turns_used}: {run.status} "
             f"({run.duration_seconds:.1f}s, model={run.model}, tools={run.tool_calls_count}, "
             f"tok={run.input_tokens}+{run.output_tokens}, cache={run.cache_read_tokens})"
         )
@@ -1326,8 +1841,13 @@ class AgyPersistentSession:
             return None
 
     def ask(self, prompt: str, trigger_reason: str = "scheduled", call_type: str = "TRADING_DECISION") -> AgyAgentRun:
-        """Send one prompt turn to the warm session (with automatic failover to Claude Code)."""
+        """Send one prompt turn to the active provider's persistent session."""
         with self._lock:
+            if self.runner.primary_provider == "claude":
+                return self._ask_claude(prompt, trigger_reason=trigger_reason, call_type=call_type)
+            if self.runner.primary_provider == "codex":
+                return self._ask_codex(prompt, trigger_reason=trigger_reason, call_type=call_type)
+
             prefer_claude, reason = self.runner.should_prefer_claude_fallback()
             if prefer_claude:
                 self._close_agy_proc()
@@ -1485,7 +2005,9 @@ class AgyPersistentSession:
             self._turns_used = 0
 
     def close(self) -> None:
-        """Close child processes and reset both `agy` and Claude resume sessions."""
+        """Close child processes and reset `agy`, Claude, and Codex resume sessions."""
         self._close_agy_proc()
         self._claude_session_id = ""
         self._claude_turns_used = 0
+        self._codex_thread_id = ""
+        self._codex_turns_used = 0

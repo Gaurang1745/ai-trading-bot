@@ -1,0 +1,200 @@
+# AI Trading Bot — Experiment 3A: Claude Swing + MIS (Claude Opus 5.6, Max Effort)
+# Strictly single-provider (Anthropic Max subscription, zero cross-provider fallback),
+# isolated DB/playbook/risk_config/MCP (:8767), shared local-reader market data.
+
+experiment:
+  id: "claude_swing"
+  name: "Exp 3A: Claude Swing + MIS"
+  email_tag: "[Claude-Swing]"
+  start_date: "2026-12-23"
+  duration_days: 180
+  starting_capital: 1000000  # ₹10 lakh
+
+paths:
+  playbook: "config/playbook_claude_swing.yaml"
+  risk_config: "src/agents/risk_config_claude_swing.yaml"
+  agent_workspace: "~/.trading-workspaces/claude_swing"
+  agent_prompts_src: ".agents/agents"
+  outputs_dir: "src/agents/outputs_claude_swing"
+
+agent_runner:
+  provider: "claude"
+  pm_persistent_session: true
+  pm_max_turns_per_session: 12
+  pm_turn_timeout_seconds: 660
+
+claude:
+  binary: "claude"
+  default_model: "claude-opus-5-6"
+  effort: "max"
+  models:
+    portfolio-manager: "claude-opus-5-6"
+    premarket-analyst: "claude-opus-5-6"
+    stock-researcher: "claude-opus-5-6"
+    risk-critic: "claude-opus-5-6"
+    strategy-reviewer: "claude-opus-5-6"
+
+claude_fallback:
+  enabled: false
+
+data:
+  shared_cache_path: "data/shared_market_cache.db"
+  local_reader_only: true
+  sync_service_url: "http://127.0.0.1:8770"
+  owns_dhan_token_refresh: false
+  refresh_daily_cache_at_eod: false
+
+trading:
+  mode: "PAPER"
+  exchanges: ["NSE", "BSE"]
+  products: ["CNC", "MIS"]
+  max_position_pct: 0.20
+  max_mis_position_pct: 0.30
+  max_mis_gross_pct: 0.60
+  mis_leverage: 5.0
+  max_sector_pct: 0.35
+  max_deployed_pct: 0.90
+  min_cash_buffer_pct: 0.10
+  min_mis_cash_buffer_pct: 0.02
+  max_cnc_hold_days: 30
+  unwind_phase_days: 5
+  min_stock_price: 10
+  min_daily_volume_cr: 1.0
+  no_new_mis_after: "14:30"
+  mis_squareoff_start: "15:00"
+  mis_squareoff_hard_deadline: "15:10"
+  mis_emergency_market_close: "15:12"
+
+trailing_sl:
+  enabled: true
+  breakeven_at_pct: 0.02
+  trail_start_pct: 0.04
+  trail_gap_pct: 0.02
+  cnc:
+    breakeven_at_pct: 0.035
+    trail_start_pct: 0.06
+    trail_gap_pct: 0.03
+  mis:
+    breakeven_at_pct: 0.015
+    trail_start_pct: 0.025
+    trail_gap_pct: 0.012
+
+risk:
+  daily_loss_limit_pct: 0.075
+  default_sl_pct: 0.02
+  min_sl_pct: 0.005
+  max_sl_pct: 0.06
+  min_confidence: 0.50
+  min_risk_reward: 1.5
+  max_risk_per_trade_pct: 0.01
+  max_ltp_deviation_pct: 0.05
+  min_trail_gap_pct: 0.01
+  min_mis_trail_gap_pct: 0.005
+  event_trade_max_pct: 0.05
+  event_trade_min_confidence: 0.70
+
+resilience:
+  agy_safe_mode_timeout_min: 20
+  sl_health_check_interval_min: 5
+  duplicate_order_window_min: 5
+  daily_backup_enabled: true
+  backup_destination: "backups/"
+
+mcp:
+  host: "127.0.0.1"
+  port: 8767
+
+# Staggered +2 min from Gemini 2A so CPU spikes never collide across providers
+pipeline:
+  premarket_time_ist: "07:50"
+  eod_time_ist: "15:42"
+  strategy_daily_time_ist: "16:05"
+  strategy_weekly_time_ist: "09:10"
+  backup_time_ist: "16:32"
+  decision_schedule_ist:
+    - "09:22"
+    - "10:07"
+    - "10:52"
+    - "11:37"
+    - "12:22"
+    - "13:07"
+    - "13:52"
+    - "14:37"
+  top_movers_count: 25
+  top_per_sector_count: 3
+  gap_threshold_pct: 2.0
+  high_low_proximity_pct: 2.0
+
+events:
+  enabled: true
+  check_interval_minutes: 5
+  debounce_minutes: 10
+  max_event_wakeups_per_day: 4
+  held_move_trigger_pct: 2.5
+  nifty_move_trigger_pct: 1.0
+  risk_drawdown_trigger_pct: 1.5
+  risk_sector_trigger_pct: 25.0
+  risk_vix_spike_pct: 10.0
+  risk_critic_cooldown_minutes: 60
+
+ai:
+  daily_candles_count: 15
+
+llm_pricing:
+  claude-opus-5-6:
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+    cache_read_per_1m: 0.0
+    cache_create_per_1m: 0.0
+  claude-sonnet-5-6:
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+    cache_read_per_1m: 0.0
+    cache_create_per_1m: 0.0
+
+dhan:
+  client_id: "${DHAN_CLIENT_ID}"
+  pin: "${DHAN_PIN}"
+  totp_secret: "${DHAN_TOTP_SECRET}"
+  access_token: "${DHAN_ACCESS_TOKEN}"
+
+telegram:
+  bot_token: "${TELEGRAM_BOT_TOKEN}"
+  chat_id: "${TELEGRAM_CHAT_ID}"
+
+email:
+  smtp_host: "${SMTP_HOST}"
+  smtp_port: "${SMTP_PORT}"
+  smtp_user: "${SMTP_USER}"
+  smtp_password: "${SMTP_PASSWORD}"
+  from_email: "${ALERT_EMAIL_FROM}"
+  to_email: "${ALERT_EMAIL_TO}"
+  use_tls: true
+
+database:
+  path: "data/claude_swing_bot.db"
+
+backup:
+  enabled: true
+  local_dir: "backups/"
+  keep_local_days: 7
+
+logging:
+  level: "INFO"
+  log_dir: "logs_claude_swing/"
+  save_prompts: true
+  save_responses: true
+
+etfs:
+  approved:
+    - NIFTYBEES
+    - BANKBEES
+    - GOLDBEES
+    - ITBEES
+    - PSUBNKBEES
+    - JUNIORBEES
+    - LIQUIDBEES
+    - CPSEETF
+    - SILVERBEES
+    - PHARMABEES
+    - MOM50

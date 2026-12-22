@@ -25,6 +25,10 @@ function formatModelName(model?: string | null): string {
   }
   if (m.includes("carbon")) return "Carbon";
   if (m.includes("hydrogen")) return "Hydrogen";
+  if (m.includes("astra") || m.includes("gpt-6.3")) return "Astra 6.3";
+  if (m.includes("opus-5-6")) return "Opus 5.6";
+  if (m.includes("sonnet-5-6")) return "Sonnet 5.6";
+  if (m.includes("opus-5-5")) return "Opus 5.5";
   if (m.includes("opus")) return "Opus";
   if (m.includes("sonnet")) return "Sonnet";
   if (m.includes("haiku")) return "Haiku";
@@ -71,11 +75,31 @@ function SideTag({ side }: { side: string }) {
   );
 }
 
+type ExperimentId =
+  | "swing"
+  | "intraday"
+  | "claude_swing"
+  | "claude_intraday"
+  | "codex_swing"
+  | "codex_intraday";
+
+const VALID_EXP_IDS: readonly ExperimentId[] = [
+  "swing",
+  "claude_swing",
+  "codex_swing",
+  "intraday",
+  "claude_intraday",
+  "codex_intraday",
+];
+
 type ExperimentSummary = {
-  id: "swing" | "intraday";
+  id: ExperimentId;
   name: string;
   shortName: string;
   subtitle: string;
+  provider?: "Gemini" | "Claude" | "Codex";
+  strategy?: "Swing + MIS" | "Pure Intraday 5×";
+  modelBadge?: string;
   available: boolean;
   portfolio_value: number;
   cash: number;
@@ -86,7 +110,7 @@ type ExperimentSummary = {
 };
 
 export default function Dashboard() {
-  const [exp, setExp] = useState<"swing" | "intraday">("swing");
+  const [exp, setExp] = useState<ExperimentId>("swing");
   const [experiments, setExperiments] = useState<ExperimentSummary[]>([]);
   const [summary, setSummary] = useState<SummaryStats | null>(null);
   const [trades, setTrades] = useState<Trade[]>([]);
@@ -105,12 +129,13 @@ export default function Dashboard() {
   // Read initial ?exp= query param on mount
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    if (params.get("exp") === "intraday") {
-      setExp("intraday");
+    const raw = params.get("exp");
+    if (raw && (VALID_EXP_IDS as readonly string[]).includes(raw)) {
+      setExp(raw as ExperimentId);
     }
   }, []);
 
-  const selectExp = (next: "swing" | "intraday") => {
+  const selectExp = (next: ExperimentId) => {
     setExp(next);
     setExpandedSymbol(null);
     const url = new URL(window.location.href);
@@ -118,7 +143,7 @@ export default function Dashboard() {
     window.history.replaceState({}, "", url.toString());
   };
 
-  const refresh = async (activeExp: "swing" | "intraday" = exp) => {
+  const refresh = async (activeExp: ExperimentId = exp) => {
     const q = `?exp=${activeExp}`;
     try {
       const [expRes, sumRes, trRes, agRes, llmRes, perfRes, posRes, histRes, quotaRes, pbRes] =
@@ -183,15 +208,17 @@ export default function Dashboard() {
     return t >= 555 && t <= 930; // 9:15 - 15:30
   })();
 
+  const activeMeta = experiments.find((e) => e.id === exp);
+
   return (
-    <main style={{ maxWidth: 920, margin: "0 auto", padding: "2rem 1rem" }}>
+    <main style={{ maxWidth: 1080, margin: "0 auto", padding: "2rem 1rem" }}>
       {/* Header */}
       <header style={{ marginBottom: "2rem" }}>
         <h1 style={{ fontSize: "1.8rem", fontWeight: 700, marginBottom: "0.25rem" }}>
           AI Trading Bot
         </h1>
         <p style={{ color: "var(--muted)", fontSize: "0.9rem" }}>
-          Autonomous Agent System &nbsp;
+          Multi-Model Autonomous Trading Arena (Gemini · Claude · Codex) &nbsp;
           <span
             style={{
               display: "inline-block",
@@ -209,12 +236,12 @@ export default function Dashboard() {
           </Link>
         </p>
 
-        {/* Multi-Experiment Switcher */}
+        {/* 6-Experiment Arena Switcher (3 Providers x 2 Strategies) */}
         <div
           style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: "0.75rem",
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))",
+            gap: "0.7rem",
             marginTop: "1rem",
           }}
         >
@@ -223,9 +250,12 @@ export default function Dashboard() {
             : [
                 {
                   id: "swing" as const,
-                  name: "Exp 2A: Hybrid Swing + MIS",
-                  shortName: "Swing + MIS",
-                  subtitle: "CNC Swings (1–30d) + 5× MIS · 45m cadence",
+                  name: "Exp 2A: Gemini Swing + MIS",
+                  shortName: "Gemini Swing",
+                  subtitle: "CNC Swings + 5× MIS · Gemini 4 Neon (High)",
+                  provider: "Gemini" as const,
+                  strategy: "Swing + MIS" as const,
+                  modelBadge: "Gemini 4 Neon · High",
                   available: true,
                   portfolio_value: summary?.portfolio_value ?? 1000000,
                   cash: summary?.cash ?? 0,
@@ -234,38 +264,25 @@ export default function Dashboard() {
                   trades_today: summary?.trades_today ?? 0,
                   open_count: (summary?.holdings_count ?? 0) + (summary?.positions_count ?? 0),
                 },
-                {
-                  id: "intraday" as const,
-                  name: "Exp 2B: Pure Intraday 5×",
-                  shortName: "Pure Intraday 5×",
-                  subtitle: "MIS Only (5× Margin, Flat by 15:00) · 25–30m cadence",
-                  available: false,
-                  portfolio_value: 1000000,
-                  cash: 1000000,
-                  total_pnl: 0,
-                  day_pnl: 0,
-                  trades_today: 0,
-                  open_count: 0,
-                },
               ]
           ).map((item) => {
             const active = exp === item.id;
+            const pct = ((item.portfolio_value - 1000000) / 1000000) * 100;
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => selectExp(item.id)}
                 style={{
-                  flex: "1 1 260px",
                   textAlign: "left",
-                  padding: "0.75rem 1rem",
+                  padding: "0.7rem 0.9rem",
                   borderRadius: 8,
                   border: active
                     ? "2px solid var(--foreground)"
                     : "1px solid var(--border)",
                   background: active ? "var(--card-bg)" : "transparent",
                   cursor: "pointer",
-                  opacity: active ? 1 : 0.78,
+                  opacity: active ? 1 : item.available ? 0.8 : 0.5,
                 }}
               >
                 <div
@@ -276,31 +293,32 @@ export default function Dashboard() {
                     gap: "0.5rem",
                   }}
                 >
-                  <strong style={{ fontSize: "0.95rem" }}>{item.name}</strong>
+                  <strong style={{ fontSize: "0.9rem" }}>{item.name}</strong>
                   <span
                     style={{
-                      fontSize: "0.85rem",
+                      fontSize: "0.82rem",
                       fontWeight: 600,
                       color: pnlColor(item.total_pnl),
                     }}
                   >
                     {item.total_pnl >= 0 ? "+" : ""}
-                    {formatINR(item.total_pnl)}
+                    {formatINR(item.total_pnl)} ({pct >= 0 ? "+" : ""}
+                    {pct.toFixed(2)}%)
                   </span>
                 </div>
                 <div
                   style={{
-                    fontSize: "0.78rem",
+                    fontSize: "0.75rem",
                     color: "var(--muted)",
-                    marginTop: "0.25rem",
+                    marginTop: "0.2rem",
                   }}
                 >
                   {item.subtitle}
                 </div>
                 <div
                   style={{
-                    fontSize: "0.78rem",
-                    marginTop: "0.35rem",
+                    fontSize: "0.76rem",
+                    marginTop: "0.3rem",
                     display: "flex",
                     gap: "0.75rem",
                   }}
@@ -364,16 +382,11 @@ export default function Dashboard() {
               sub={`Status: ${quota.alert_level} · ${quota.timestamp.split(" ")[1]?.slice(0, 5) ?? ""}`}
             />
           ) : (
-            <>
-              <StatCard
-                label="AI Cost Today"
-                value={`$${summary.ai_cost_today.toFixed(4)}`}
-              />
-              <StatCard
-                label="AI Cost To Date"
-                value={`$${summary.ai_cost_total.toFixed(4)}`}
-              />
-            </>
+            <StatCard
+              label="Active Model"
+              value={activeMeta?.modelBadge ?? "Subscription"}
+              sub={`${activeMeta?.provider ?? "AI"} OAuth · $0 API`}
+            />
           )}
         </div>
       )}

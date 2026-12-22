@@ -1,0 +1,196 @@
+# AI Trading Bot — Experiment 4A: Codex Swing + MIS (GPT-6.3 Astra, Max Effort)
+# Strictly single-provider (OpenAI Codex subscription, zero cross-provider fallback),
+# isolated DB/playbook/risk_config/MCP (:8769), shared local-reader market data.
+
+experiment:
+  id: "codex_swing"
+  name: "Exp 4A: Codex Swing + MIS"
+  email_tag: "[Codex-Swing]"
+  start_date: "2026-12-23"
+  duration_days: 180
+  starting_capital: 1000000  # ₹10 lakh
+
+paths:
+  playbook: "config/playbook_codex_swing.yaml"
+  risk_config: "src/agents/risk_config_codex_swing.yaml"
+  agent_workspace: "~/.trading-workspaces/codex_swing"
+  agent_prompts_src: ".agents/agents"
+  outputs_dir: "src/agents/outputs_codex_swing"
+
+agent_runner:
+  provider: "codex"
+  pm_persistent_session: true
+  pm_max_turns_per_session: 12
+  pm_turn_timeout_seconds: 660
+
+codex:
+  binary: "codex"
+  default_model: "gpt-6.3-astra"
+  reasoning_effort: "max"
+  web_search: "live"
+  models:
+    portfolio-manager: "gpt-6.3-astra"
+    premarket-analyst: "gpt-6.3-astra"
+    stock-researcher: "gpt-6.3-astra"
+    risk-critic: "gpt-6.3-astra"
+    strategy-reviewer: "gpt-6.3-astra"
+
+claude_fallback:
+  enabled: false
+
+data:
+  shared_cache_path: "data/shared_market_cache.db"
+  local_reader_only: true
+  sync_service_url: "http://127.0.0.1:8770"
+  owns_dhan_token_refresh: false
+  refresh_daily_cache_at_eod: false
+
+trading:
+  mode: "PAPER"
+  exchanges: ["NSE", "BSE"]
+  products: ["CNC", "MIS"]
+  max_position_pct: 0.20
+  max_mis_position_pct: 0.30
+  max_mis_gross_pct: 0.60
+  mis_leverage: 5.0
+  max_sector_pct: 0.35
+  max_deployed_pct: 0.90
+  min_cash_buffer_pct: 0.10
+  min_mis_cash_buffer_pct: 0.02
+  max_cnc_hold_days: 30
+  unwind_phase_days: 5
+  min_stock_price: 10
+  min_daily_volume_cr: 1.0
+  no_new_mis_after: "14:30"
+  mis_squareoff_start: "15:00"
+  mis_squareoff_hard_deadline: "15:10"
+  mis_emergency_market_close: "15:12"
+
+trailing_sl:
+  enabled: true
+  breakeven_at_pct: 0.02
+  trail_start_pct: 0.04
+  trail_gap_pct: 0.02
+  cnc:
+    breakeven_at_pct: 0.035
+    trail_start_pct: 0.06
+    trail_gap_pct: 0.03
+  mis:
+    breakeven_at_pct: 0.015
+    trail_start_pct: 0.025
+    trail_gap_pct: 0.012
+
+risk:
+  daily_loss_limit_pct: 0.075
+  default_sl_pct: 0.02
+  min_sl_pct: 0.005
+  max_sl_pct: 0.06
+  min_confidence: 0.50
+  min_risk_reward: 1.5
+  max_risk_per_trade_pct: 0.01
+  max_ltp_deviation_pct: 0.05
+  min_trail_gap_pct: 0.01
+  min_mis_trail_gap_pct: 0.005
+  event_trade_max_pct: 0.05
+  event_trade_min_confidence: 0.70
+
+resilience:
+  agy_safe_mode_timeout_min: 20
+  sl_health_check_interval_min: 5
+  duplicate_order_window_min: 5
+  daily_backup_enabled: true
+  backup_destination: "backups/"
+
+mcp:
+  host: "127.0.0.1"
+  port: 8769
+
+# Staggered +4 min from Gemini 2A so CPU spikes never collide across providers
+pipeline:
+  premarket_time_ist: "07:53"
+  eod_time_ist: "15:44"
+  strategy_daily_time_ist: "16:10"
+  strategy_weekly_time_ist: "09:40"
+  backup_time_ist: "16:34"
+  decision_schedule_ist:
+    - "09:24"
+    - "10:09"
+    - "10:54"
+    - "11:39"
+    - "12:24"
+    - "13:09"
+    - "13:54"
+    - "14:39"
+  top_movers_count: 25
+  top_per_sector_count: 3
+  gap_threshold_pct: 2.0
+  high_low_proximity_pct: 2.0
+
+events:
+  enabled: true
+  check_interval_minutes: 5
+  debounce_minutes: 10
+  max_event_wakeups_per_day: 4
+  held_move_trigger_pct: 2.5
+  nifty_move_trigger_pct: 1.0
+  risk_drawdown_trigger_pct: 1.5
+  risk_sector_trigger_pct: 25.0
+  risk_vix_spike_pct: 10.0
+  risk_critic_cooldown_minutes: 60
+
+ai:
+  daily_candles_count: 15
+
+llm_pricing:
+  gpt-6.3-astra:
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+    cache_read_per_1m: 0.0
+    cache_create_per_1m: 0.0
+
+dhan:
+  client_id: "${DHAN_CLIENT_ID}"
+  pin: "${DHAN_PIN}"
+  totp_secret: "${DHAN_TOTP_SECRET}"
+  access_token: "${DHAN_ACCESS_TOKEN}"
+
+telegram:
+  bot_token: "${TELEGRAM_BOT_TOKEN}"
+  chat_id: "${TELEGRAM_CHAT_ID}"
+
+email:
+  smtp_host: "${SMTP_HOST}"
+  smtp_port: "${SMTP_PORT}"
+  smtp_user: "${SMTP_USER}"
+  smtp_password: "${SMTP_PASSWORD}"
+  from_email: "${ALERT_EMAIL_FROM}"
+  to_email: "${ALERT_EMAIL_TO}"
+  use_tls: true
+
+database:
+  path: "data/codex_swing_bot.db"
+
+backup:
+  enabled: true
+  local_dir: "backups/"
+  keep_local_days: 7
+
+logging:
+  level: "INFO"
+  log_dir: "logs_codex_swing/"
+  save_prompts: true
+  save_responses: true
+
+etfs:
+  approved:
+    - NIFTYBEES
+    - BANKBEES
+    - GOLDBEES
+    - ITBEES
+    - PSUBNKBEES
+    - JUNIORBEES
+    - LIQUIDBEES
+    - CPSEETF
+    - SILVERBEES
+    - PHARMABEES
+    - MOM50

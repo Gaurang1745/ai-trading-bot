@@ -19,14 +19,14 @@ logger = logging.getLogger(__name__)
 class PreMarketResearchAgent:
     """Gathers pre-market intelligence via web search and persists via MCP."""
 
-    def __init__(self, runner: AgyAgentRunner, config: dict):
+    def __init__(self, runner: AgyAgentRunner, config: dict, outputs_dir: str | None = None):
         self.runner = runner
         self.config = config
-        agy_cfg = config.get("agy", {})
-        models_cfg = agy_cfg.get("models", {})
+        agy_cfg = config.get("agy", {}) or {}
+        models_cfg = agy_cfg.get("models", {}) or {}
         self.model = models_cfg.get("premarket_analyst", agy_cfg.get("default_model", "gemini-4-neon-high"))
         self._schemas_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schemas")
-        self._outputs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
+        self._outputs_dir = outputs_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
 
     def run(self) -> AgyAgentRun:
         """Run pre-market research. Returns AgyAgentRun."""
