@@ -81,7 +81,7 @@ resilience:
 
 agy:
   binary: "agy"
-  default_model: "gemini-4-neon-high"
+  default_model: "gemini-4-neon-xhigh"
   quota_group: "Gemini Models"
   quota_warning_pct: 25.0
   quota_critical_pct: 10.0
@@ -89,13 +89,13 @@ agy:
   quota_failover_pct: 0.0
   pm_persistent_session: true
   pm_max_turns_per_session: 16
-  pm_turn_timeout_seconds: 480
+  pm_turn_timeout_seconds: 600
   models:
-    portfolio_manager: "gemini-4-neon-high"
-    premarket_analyst: "gemini-4-neon-high"
-    stock_researcher: "gemini-4-neon-high"
-    risk_critic: "gemini-4-neon-high"
-    strategy_daily: "gemini-4-neon-high"
+    portfolio_manager: "gemini-4-neon-xhigh"
+    premarket_analyst: "gemini-4-neon-xhigh"
+    stock_researcher: "gemini-4-neon-xhigh"
+    risk_critic: "gemini-4-neon-xhigh"
+    strategy_daily: "gemini-4-neon-xhigh"
     strategy_weekly: "gemini-4-neon-xhigh"
 
 claude_fallback:

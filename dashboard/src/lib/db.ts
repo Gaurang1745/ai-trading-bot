@@ -49,10 +49,10 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentConfig> = {
     id: "swing",
     name: "Exp 2A: Gemini Swing + MIS",
     shortName: "Gemini Swing",
-    subtitle: "CNC Swings + 5× MIS · Gemini 4 Neon (High)",
+    subtitle: "CNC Swings + 5× MIS · Gemini 4 Neon (XHigh)",
     provider: "Gemini",
     strategy: "Swing + MIS",
-    modelBadge: "Gemini 4 Neon · High",
+    modelBadge: "Gemini 4 Neon · XHigh",
     dbPath:
       process.env.TRADING_DB_PATH ||
       path.join(BOT_ROOT, "data", "trading_bot.db"),
@@ -97,10 +97,10 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentConfig> = {
     id: "intraday",
     name: "Exp 2B: Gemini Intraday 5×",
     shortName: "Gemini Intraday",
-    subtitle: "MIS Only (5× Guarded) · Gemini 4 Neon (High)",
+    subtitle: "MIS Only (5× Guarded) · Gemini 4 Neon (XHigh)",
     provider: "Gemini",
     strategy: "Pure Intraday 5×",
-    modelBadge: "Gemini 4 Neon · High",
+    modelBadge: "Gemini 4 Neon · XHigh",
     dbPath:
       process.env.TRADING_INTRADAY_DB_PATH ||
       path.join(BOT_ROOT, "data", "intraday_bot.db"),

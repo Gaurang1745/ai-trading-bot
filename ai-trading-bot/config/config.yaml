@@ -77,7 +77,7 @@ resilience:
 # Antigravity CLI (agy) — Primary: 100% Gemini 4 Neon via subscription + quota email/Telegram alerts
 agy:
   binary: "agy"
-  default_model: "gemini-4-neon-high"
+  default_model: "gemini-4-neon-xhigh"
   quota_group: "Gemini Models"
   quota_warning_pct: 25.0           # Email + Telegram warning when 5h or weekly < 25%
   quota_critical_pct: 10.0          # Email + Telegram critical alert when < 10%
@@ -85,13 +85,13 @@ agy:
   quota_failover_pct: 0.0           # Use Gemini until fully exhausted; agy quota errors mid-run also fail over to Claude
   pm_persistent_session: true       # Keep warm daily stream-json session for KV-cache reuse
   pm_max_turns_per_session: 12
-  pm_turn_timeout_seconds: 540
+  pm_turn_timeout_seconds: 660
   models:
-    portfolio_manager: "gemini-4-neon-high"
-    premarket_analyst: "gemini-4-neon-high"
-    stock_researcher: "gemini-4-neon-high"
-    risk_critic: "gemini-4-neon-high"
-    strategy_daily: "gemini-4-neon-high"
+    portfolio_manager: "gemini-4-neon-xhigh"
+    premarket_analyst: "gemini-4-neon-xhigh"
+    stock_researcher: "gemini-4-neon-xhigh"
+    risk_critic: "gemini-4-neon-xhigh"
+    strategy_daily: "gemini-4-neon-xhigh"
     strategy_weekly: "gemini-4-neon-xhigh"
 
 # Automatic multi-provider fallback: Claude Code CLI (Anthropic Max subscription, zero API calls)
