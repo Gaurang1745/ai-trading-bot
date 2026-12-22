@@ -922,7 +922,14 @@ class AgyAgentRunner:
             else:
                 err_txt = str(parsed.get("error") or run.stderr or f"Exit code {proc.returncode}")
                 low = err_txt.lower()
-                if any(k in low for k in ("rate limit", "usage limit", "limit reached", "quota", "overloaded")):
+                if any(
+                    k in low
+                    for k in (
+                        "rate limit", "usage limit", "limit reached", "hit your limit",
+                        "weekly limit", "5-hour", "usage cap", "quota", "overloaded",
+                        "insufficient_quota", "out of extra usage", "resets at",
+                    )
+                ):
                     run.status = "EXHAUSTED"
                 else:
                     run.status = "ERROR"
@@ -1049,6 +1056,7 @@ class AgyAgentRunner:
             cfg_args.extend([
                 "-c", f'mcp_servers.trading-mcp.url={json.dumps(mcp_url)}',
                 "-c", 'mcp_servers.trading-mcp.bearer_token_env_var="TRADING_MCP_TOKEN"',
+                "-c", 'mcp_servers.trading-mcp.default_tools_approval_mode="approve"',
                 "-c", "mcp_servers.trading-mcp.tool_timeout_sec=120",
             ])
             if disabled_tools:
@@ -1061,7 +1069,6 @@ class AgyAgentRunner:
                 self.codex_bin, "exec", "resume",
                 *cfg_args,
                 "-m", chosen_model,
-                "--ignore-user-config",
                 "--skip-git-repo-check",
                 "--trust",
                 "--json",
@@ -1075,7 +1082,6 @@ class AgyAgentRunner:
                 *cfg_args,
                 "-m", chosen_model,
                 "--no-subagents",
-                "--ignore-user-config",
                 "--skip-git-repo-check",
                 "--trust",
                 "--json",
@@ -1150,7 +1156,14 @@ class AgyAgentRunner:
             else:
                 err_txt = str(parsed.get("error") or run.stderr or f"Exit code {proc.returncode}")
                 low = err_txt.lower()
-                if any(k in low for k in ("rate limit", "usage limit", "limit reached", "quota", "too many requests", "429")):
+                if any(
+                    k in low
+                    for k in (
+                        "rate limit", "usage limit", "limit reached", "hit your limit",
+                        "weekly limit", "5-hour", "usage cap", "quota", "too many requests",
+                        "429", "insufficient_quota", "resets at",
+                    )
+                ):
                     run.status = "EXHAUSTED"
                 else:
                     run.status = "ERROR"

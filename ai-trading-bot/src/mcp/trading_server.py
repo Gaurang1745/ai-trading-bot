@@ -1646,6 +1646,7 @@ class TradingMCPServer:
             "[mcp_servers.trading-mcp]\n"
             f'url = "{self.url}"\n'
             'bearer_token_env_var = "TRADING_MCP_TOKEN"\n'
+            'default_tools_approval_mode = "approve"\n'
             "tool_timeout_sec = 120\n"
         )
         tmp_toml = f"{codex_toml_path}.tmp"
